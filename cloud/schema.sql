@@ -1,0 +1,35 @@
+CREATE TABLE IF NOT EXISTS owner (
+ email TEXT PRIMARY KEY, verifier TEXT NOT NULL, factor TEXT NOT NULL, step INTEGER NOT NULL DEFAULT -1
+);
+CREATE TABLE IF NOT EXISTS sessions (
+ hash TEXT PRIMARY KEY, email TEXT NOT NULL REFERENCES owner(email), expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS codes (
+ hash TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL REFERENCES owner(email), expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS phones (
+ id TEXT PRIMARY KEY, email TEXT NOT NULL REFERENCES owner(email), name TEXT NOT NULL,
+ pub TEXT NOT NULL UNIQUE, pairing TEXT NOT NULL UNIQUE, seq INTEGER DEFAULT 0,
+ last_hash TEXT, last_seen REAL, fix_at REAL, latest TEXT, received TEXT
+);
+CREATE TABLE IF NOT EXISTS fixes (
+ device TEXT NOT NULL REFERENCES phones(id) ON DELETE CASCADE, seq INTEGER NOT NULL,
+ at REAL NOT NULL, body TEXT NOT NULL, PRIMARY KEY(device,seq)
+);
+CREATE TABLE IF NOT EXISTS audit (
+ email TEXT NOT NULL, at INTEGER NOT NULL, action TEXT NOT NULL, device TEXT
+);
+CREATE INDEX IF NOT EXISTS activity ON audit(email, at DESC);
+CREATE TRIGGER IF NOT EXISTS consume AFTER INSERT ON phones BEGIN
+ DELETE FROM codes WHERE hash=NEW.pairing;
+ INSERT INTO audit VALUES(NEW.email,unixepoch(),'paired',NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS record AFTER DELETE ON phones BEGIN
+ INSERT INTO audit VALUES(OLD.email,unixepoch(),'unlinked',OLD.id);
+END;
+CREATE TRIGGER IF NOT EXISTS prune AFTER INSERT ON fixes BEGIN
+ DELETE FROM fixes WHERE device=NEW.device AND seq<=NEW.seq-2880;
+END;
+CREATE TRIGGER IF NOT EXISTS observe AFTER UPDATE OF seq ON phones BEGIN
+ INSERT INTO fixes VALUES(NEW.id,NEW.seq,json_extract(NEW.received,'$.at'),NEW.received);
+END;

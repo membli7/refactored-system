@@ -1,0 +1,144 @@
+const encode = s => new TextEncoder().encode(s);
+const hex = bytes => Array.from(new Uint8Array(bytes), x => x.toString(16).padStart(2,"0")).join("");
+const token = () => hex(crypto.getRandomValues(new Uint8Array(32)));
+export const hash = async s => hex(await crypto.subtle.digest("SHA-256",encode(s)));
+const decode = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+function check(ok, status=400) { if (!ok) throw status; }
+function field(value, size=512) {
+  check(typeof value === "string" && value.length > 0 && value.length <= size);
+  return value;
+}
+export async function otp(secret, step) {
+  const bytes = new Uint8Array(8);
+  new DataView(bytes.buffer).setUint32(4,step);
+  const key = await crypto.subtle.importKey("raw",decode(secret),{name:"HMAC",hash:"SHA-1"},false,["sign"]);
+  const mac = new DataView(await crypto.subtle.sign("HMAC",key,bytes));
+  return String((mac.getUint32(mac.getUint8(19)&15)&0x7fffffff)%1000000).padStart(6,"0");
+}
+async function verify(pub, sig, data) {
+  try {
+    const key = await crypto.subtle.importKey("spki",decode(pub),{name:"ECDSA",namedCurve:"P-256"},false,["verify"]);
+    check(await crypto.subtle.verify({name:"ECDSA",hash:"SHA-256"},key,decode(sig),encode(data)),403);
+  } catch { throw 403; }
+}
+async function route(req,db) {
+  const {pathname:p,origin,protocol} = new URL(req.url);
+  check(protocol==="https:" && (!req.headers.has("Origin") || req.headers.get("Origin")===origin),403);
+  const now = Math.floor(Date.now()/1000);
+  const sql = (statement,...args) => db.prepare(statement).bind(...args);
+  const first = (...args) => sql(...args).first();
+  const list = async (...args) => (await sql(...args).all()).results;
+  const post = req.method==="POST", get = req.method==="GET";
+  const audit = (email,action) => sql("INSERT INTO audit VALUES(?,?,?,NULL)",email,now,action);
+  let raw="", b={};
+  if (post && req.body) {
+    check(Number(req.headers.get("Content-Length") || 0)<=8192,413);
+    const reader = req.body.getReader();
+    const decoder = new TextDecoder("utf-8",{fatal:true});
+    let length=0;
+    for (;;) {
+      const {done,value} = await reader.read();
+      if (done) break;
+      length+=value.length;
+      check(length<=8192,413);
+      raw+=decoder.decode(value,{stream:true});
+    }
+    raw+=decoder.decode();
+    try { b=JSON.parse(raw || "{}"); } catch { throw 400; }
+    check(b && typeof b==="object");
+  }
+  if (post && p==="/api/login") {
+    const email = field(b.email,150).trim().toLowerCase();
+    const owner = await first("SELECT * FROM owner WHERE email=? AND verifier=?",email,await hash(field(b.password)));
+    check(owner,401);
+    let step = Math.floor(now/30);
+    if (await otp(owner.factor,step)!==b.otp) step--;
+    check(await otp(owner.factor,step)===b.otp,401);
+    const session = token();
+    const result = await sql("UPDATE owner SET step=? WHERE email=? AND step<?",step,email,step).run();
+    check(result.meta.changes===1,401);
+    await db.batch([sql("DELETE FROM sessions WHERE expires<=?",now),
+      sql("INSERT INTO sessions VALUES(?,?,?)",await hash(session),email,now+43200),audit(email,"signed in")]);
+    return {token:session,email};
+  }
+  if (post && (p==="/pair" || p==="/preview")) {
+    const code = await hash(field(b.code));
+    const row = await first("SELECT email FROM codes WHERE hash=? AND expires>?",code,now);
+    check(row,401);
+    if (p==="/preview") return {owner:row.email};
+    check(row.email===b.owner,401);
+    await verify(field(b.key),req.headers.get("X-Signature"),p+"\n"+raw);
+    const device = token();
+    const paired = await first("INSERT OR IGNORE INTO phones(id,email,name,pub,pairing) SELECT ?,email,?,?,hash FROM codes WHERE hash=? AND email=? AND expires>unixepoch() RETURNING id",
+      device,field(b.model,128),b.key,code,b.owner);
+    check(paired,409);
+    return {device};
+  }
+  if (post && p==="/fix") {
+    const id=field(b.device,64);
+    const phone=await first("SELECT pub,seq,last_hash FROM phones WHERE id=?",id);
+    check(phone,401);
+    await verify(phone.pub,req.headers.get("X-Signature"),p+"\n"+raw);
+    const digest=await hash(raw);
+    if (phone.seq===b.seq && digest===phone.last_hash) return {seq:b.seq};
+    check(Number.isSafeInteger(b.seq) && b.seq===phone.seq+1,409);
+    for (const [v,min,max] of [[b.lat,-90,90],[b.lon,-180,180],[b.at,1,now+30],[b.accuracy,0,100000],[b.battery??0,0,100]]) {
+      check(Number.isFinite(v) && v>=min && v<=max);
+    }
+    check(["gps","network","fused"].includes(b.source) && ["mobile","Wi-Fi","offline","other"].includes(b.network));
+    const {lat,lon,accuracy,network,source,battery,at,seq}=b;
+    const body=JSON.stringify({lat,lon,accuracy,network,source,battery,at});
+    const update=await first("UPDATE phones SET seq=?,last_hash=?,last_seen=?,received=?,latest=CASE WHEN coalesce(fix_at,0)<=? THEN ? ELSE latest END,fix_at=max(coalesce(fix_at,0),?) WHERE id=? AND seq=? RETURNING seq",
+        seq,digest,now,body,at,body,at,id,seq-1);
+    check(update,409);
+    return {seq};
+  }
+  const auth=req.headers.get("Authorization")||"";
+  check(/^Bearer [a-f0-9]{64}$/.test(auth),401);
+  const session=await hash(auth.slice(7));
+  const user=await first("SELECT email FROM sessions WHERE hash=? AND expires>?",session,now);
+  check(user,401);
+  const {email}=user;
+  if (get && p==="/api/me") return {email};
+  if (post && p==="/api/logout") {
+    await sql("DELETE FROM sessions WHERE hash=?",session).run();
+    return {};
+  }
+  if (post && p==="/api/revoke") {
+    await db.batch([sql("DELETE FROM sessions WHERE email=? AND hash<>?",email,session),
+      sql("DELETE FROM codes WHERE email=?",email),audit(email,"other sessions revoked")]);
+    return {};
+  }
+  if (post && p==="/api/enroll-code") {
+    const code=token();
+    await db.batch([sql("INSERT OR REPLACE INTO codes VALUES(?,?,?)",await hash(code),email,now+600),
+      audit(email,"pairing code issued")]);
+    return {url:origin,code,expires:now+600};
+  }
+  if (get && p==="/api/audit") return list("SELECT at,action,device FROM audit WHERE email=? ORDER BY at DESC,rowid DESC LIMIT 30",email);
+  if (get && p==="/api/devices") {
+    const rows=await list("SELECT id,name,last_seen,fix_at,latest FROM phones WHERE email=?",email);
+    return rows.map(({latest,...d})=>({...d,...JSON.parse(latest),live:!!d.fix_at && now-d.fix_at<=90}));
+  }
+  const match=p.match(/^\/api\/devices\/([0-9a-f]{64})(\/history)?$/);
+  if (match && get && match[2]) {
+    check(await first("SELECT id FROM phones WHERE id=? AND email=?",match[1],email),404);
+    return (await list("SELECT body FROM fixes WHERE device=? ORDER BY seq DESC LIMIT 50",match[1])).map(r=>JSON.parse(r.body));
+  }
+  if (match && !match[2] && req.method==="DELETE") {
+    check(await first("DELETE FROM phones WHERE email=? AND id=? RETURNING id",email,match[1]),404);
+    return {};
+  }
+  throw 404;
+}
+
+export default {
+  async fetch(req,env) {
+    const headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"};
+    try { return Response.json(await route(req,env.DB),{headers}); }
+    catch (e) {
+      const status=Number.isInteger(e)?e:500;
+      return Response.json({error:status===401?"Sign in again with a fresh code":"Request failed ("+status+")"},{status,headers});
+    }
+  }
+};

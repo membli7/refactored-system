@@ -1,0 +1,10 @@
+{
+  "name": "aegisos-phase1",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-03-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {"enabled":false},
+  "assets": {"directory":"./public"},
+  "d1_databases": [{"binding":"DB","database_name":"aegisos-phase1","database_id":"DATABASE_UUID"}]
+}
