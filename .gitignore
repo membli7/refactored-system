@@ -1,0 +1,6 @@
+*.db*
+phone_os*/
+__pycache__/
+*.py[cod]
+*.log
+*.pid

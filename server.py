@@ -1,0 +1,276 @@
+"""AegisOS synthetic device lab. One SQLite connection, serialized transactions."""
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sqlite3
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit, parse_qs
+
+COMMANDS = set("LOCATE LOCK UNLOCK PLAY_ALARM STOP_ALARM MARK_STOLEN MARK_FOUND FACTORY_WIPE GO_OFFLINE COME_ONLINE".split())
+DEMO = "demo@aegis.os"
+SCHEMA = """
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS owners(id INTEGER PRIMARY KEY,email TEXT UNIQUE,salt BLOB,digest BLOB);
+CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,owner INTEGER REFERENCES owners,expires REAL);
+CREATE TABLE IF NOT EXISTS enroll_codes(code TEXT PRIMARY KEY,owner INTEGER REFERENCES owners,expires REAL);
+CREATE TABLE IF NOT EXISTS devices(
+ id TEXT PRIMARY KEY,owner INTEGER REFERENCES owners,hardware_id TEXT UNIQUE,device_secret TEXT,
+ name TEXT,model TEXT,firmware_version TEXT,fingerprint TEXT,state TEXT DEFAULT 'active',
+ stolen INTEGER DEFAULT 0,alarm INTEGER DEFAULT 0,wipe_count INTEGER DEFAULT 0,
+ battery REAL,network TEXT,lat REAL,lon REAL,accuracy REAL,last_seen REAL,source TEXT,fix_at REAL);
+CREATE TABLE IF NOT EXISTS locations(id INTEGER PRIMARY KEY,device TEXT REFERENCES devices ON DELETE CASCADE,
+ at REAL,lat REAL,lon REAL,accuracy REAL,source TEXT,rssi REAL);
+CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,device TEXT REFERENCES devices ON DELETE CASCADE,
+ at REAL,type TEXT,detail TEXT,lat REAL,lon REAL);
+CREATE TABLE IF NOT EXISTS commands(id INTEGER PRIMARY KEY AUTOINCREMENT,device TEXT REFERENCES devices ON DELETE CASCADE,
+ at REAL,type TEXT,status TEXT DEFAULT 'pending',result TEXT,acked_at REAL);
+CREATE TABLE IF NOT EXISTS signatures(sig TEXT PRIMARY KEY,expires REAL);
+CREATE INDEX IF NOT EXISTS loc_idx ON locations(device,id);
+CREATE INDEX IF NOT EXISTS ev_idx ON events(device,id);
+"""
+
+
+def password(value, salt):
+    return hashlib.pbkdf2_hmac("sha256", value.encode(), salt, 600000)
+
+
+def token():
+    return secrets.token_urlsafe(32)
+
+
+def digest(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+class Problem(Exception):
+    pass
+
+
+def require(ok, code=400, message="Invalid request"):
+    if not ok:
+        raise Problem(code, message)
+
+
+def field(body, key, default=None):
+    value = body.get(key, default)
+    require(isinstance(value, str) and 0 < len(value.strip()) <= 512, 400, "Invalid " + key)
+    return value.strip()
+
+
+def number(body, key, lo, hi):
+    value = body.get(key)
+    require(type(value) in (int, float) and lo <= value <= hi, 400, "Invalid " + key)
+    return value
+
+
+def public(row):
+    result = dict(row)
+    del result["device_secret"], result["owner"]
+    result["_online"] = time.time() - (row["last_seen"] or 0) <= 15
+    return result
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def respond(self, code, data, mime="application/json"):
+        if not isinstance(data, bytes):
+            data = json.dumps(data).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def handle_request(self):
+        try:
+            assets = {"/": "text/html", "/index.html": "text/html",
+                      "/style.css": "text/css", "/app.js": "text/javascript"}
+            path = urlsplit(self.path).path
+            if self.command == "GET" and path in assets:
+                asset = Path(__file__).parent / "dashboard" / (path[1:] or "index.html")
+                return self.respond(200, asset.read_bytes(), assets[path])
+            size = int(self.headers.get("Content-Length", "0"))
+            require(0 <= size <= 65536, 413, "Body too large")
+            raw = self.rfile.read(size)
+            body = json.loads(raw or b"{}")
+            require(isinstance(body, dict))
+            self.db = self.server.db
+            with self.server.lock, self.db:
+                result = self.route(path, body, raw)
+            self.respond(200, result)
+        except Problem as exc:
+            self.respond(exc.args[0], {"error": exc.args[1]})
+        except (ValueError, OverflowError, RecursionError):
+            self.respond(400, {"error": "Malformed input"})
+
+    do_GET = do_DELETE = do_POST = handle_request
+
+    def one(self, sql, *args):
+        return self.db.execute(sql, args).fetchone()
+
+    def event(self, device, kind, detail, lat=None, lon=None):
+        self.db.execute("INSERT INTO events VALUES(NULL,?,?,?,?,?,?)",
+                        (device, time.time(), kind, detail, lat, lon))
+
+    def route(self, path, b, raw):
+        run = self.db.execute
+        now = time.time()
+        post = self.command == "POST"
+        if post and path in ("/api/register", "/api/login"):
+            email = field(b, "email").lower()
+            field(b, "password")
+            pw = b["password"]
+            if path == "/api/register":
+                require("@" in email and len(pw) >= 8, 400, "Enter email and at least 8 password characters")
+                salt = secrets.token_bytes(16)
+                require(run("INSERT OR IGNORE INTO owners VALUES(NULL,?,?,?)",
+                            (email, salt, password(pw, salt))).rowcount, 409, "Account exists")
+            user = self.one("SELECT * FROM owners WHERE email=?", email)
+            if path == "/api/login":
+                check = password(pw, user["salt"] if user else bytes(16))
+                require(user and hmac.compare_digest(check, user["digest"]), 401, "Invalid credentials")
+            session = token()
+            run("INSERT INTO sessions VALUES(?,?,?)", (digest(session), user["id"], now+86400))
+            return dict(token=session, email=email)
+        if post and path.startswith("/api/device/"):
+            return self.device(path.split("/api/device/")[1], b, raw, now)
+
+        auth = self.headers.get("Authorization", "")
+        session = digest(auth.removeprefix("Bearer "))
+        user = self.one("SELECT owners.* FROM owners JOIN sessions ON owners.id=sessions.owner WHERE token=? AND expires>?", session, now)
+        require(auth.startswith("Bearer ") and user, 401, "Please sign in")
+        owner = user["id"]
+        if path == "/api/me" and self.command == "GET":
+            return dict(email=user["email"], id=owner)
+        if path == "/api/logout" and post:
+            run("DELETE FROM sessions WHERE token=?", (session,))
+            return {}
+        if path == "/api/enroll-code" and post:
+            code = token()
+            run("INSERT INTO enroll_codes VALUES(?,?,?)", (digest(code), owner, now+600))
+            return dict(code=code)
+        if path == "/api/devices" and self.command == "GET":
+            return [public(d) for d in run("SELECT * FROM devices WHERE owner=? ORDER BY hardware_id", (owner,))]
+        require(path.startswith("/api/devices/"), 404, "Unknown endpoint")
+        device, _, action = path[13:].partition("/")
+        row = self.one("SELECT * FROM devices WHERE owner=? AND id=?", owner, device)
+        require(row, 404, "Unknown device")
+        if self.command == "GET":
+            if not action:
+                return public(row)
+            table = {"history": "locations", "events": "events", "commands": "commands"}.get(action)
+            require(table, 404, "Unknown resource")
+            limit = int(parse_qs(urlsplit(self.path).query).get("limit", ["50"])[0])
+            require(1 <= limit <= 500)
+            return [dict(x) for x in run(f"SELECT * FROM {table} WHERE device=? ORDER BY id DESC LIMIT ?", (device, limit))]
+        if not action and self.command == "DELETE":
+            run("DELETE FROM devices WHERE id=?", (device,))
+            return {}
+        require(post and action == "commands", 404, "Unknown endpoint")
+        kind = field(b, "type")
+        require(kind in COMMANDS, 400, "Unknown command")
+        cid = run("INSERT INTO commands(device,at,type) VALUES(?,?,?)", (device, now, kind)).lastrowid
+        self.event(device, "COMMAND_QUEUED", kind)
+        return dict(id=cid, status="pending")
+
+    def device(self, action, b, raw, now):
+        run = self.db.execute
+        device = self.headers.get("X-Device-Id", "")
+        stamp = self.headers.get("X-Timestamp", "")
+        sig = self.headers.get("X-Signature", "")
+        require(stamp.isascii() and stamp.isdigit() and len(stamp) <= 12 and
+                abs(now-int(stamp)) <= 300, 401, "Invalid timestamp")
+        if action == "enroll":
+            key = field(b, "code")
+            code = self.one("SELECT owner FROM enroll_codes WHERE code=? AND expires>?", digest(key), now)
+            require(code and device == field(b, "hardware_id"), 401, "Invalid enrolment")
+        else:
+            d = self.one("SELECT * FROM devices WHERE id=?", device)
+            require(d, 401, "Unknown identity")
+            key = d["device_secret"]
+        expected = hmac.new(key.encode(), f"POST\n{self.path}\n{stamp}\n".encode()+raw, "sha256").hexdigest()
+        require(sig.isascii() and hmac.compare_digest(expected, sig), 401, "Invalid signature")
+        run("DELETE FROM signatures WHERE expires<?", (now,))
+        require(run("INSERT OR IGNORE INTO signatures VALUES(?,?)", (sig, int(stamp)+300)).rowcount, 401, "Replayed request")
+        if action == "enroll":
+            model = field(b, "model")
+            uid, secret = token(), token()
+            require(run("""INSERT OR IGNORE INTO devices(id,owner,hardware_id,device_secret,name,model,firmware_version,fingerprint)
+                        VALUES(?,?,?,?,?,?,?,?)""", (uid, code["owner"], device, secret, field(b, "name", model),
+                        model, field(b, "firmware_version"), field(b, "fingerprint"))).rowcount, 409, "Hardware already enrolled")
+            run("DELETE FROM enroll_codes WHERE code=?", (digest(key),))
+            self.event(uid, "ENROLLED", model)
+            return dict(device_id=uid, device_secret=secret)
+        if action == "commands":
+            items = [dict(x) for x in run("SELECT * FROM commands WHERE device=? AND status='pending' ORDER BY id", (device,))]
+            run("UPDATE commands SET status='sent' WHERE device=? AND status='pending'", (device,))
+            return dict(commands=[dict(x, status="sent") for x in items])
+        if action == "command-result":
+            cid = number(b, "id", 1, 2**63-1)
+            cmd = self.one("SELECT * FROM commands WHERE device=? AND id=?", device, cid)
+            require(cmd and cmd["status"] != "pending", 404, "Unknown command")
+            if cmd["status"] == "sent":
+                status = "failed" if b.get("failed") else "acked"
+                detail = field(b, "detail")
+                run("UPDATE commands SET status=?,result=?,acked_at=? WHERE id=?", (status, detail, now, cid))
+                self.event(device, "COMMAND_ACK", cmd["type"]+" · "+detail)
+            return {}
+        if action == "events":
+            lat = number(b, "lat", -90, 90) if "lat" in b else None
+            lon = number(b, "lon", -180, 180) if "lon" in b else None
+            self.event(device, field(b, "type"), field(b, "detail"), lat, lon)
+            return {}
+        require(action in ("heartbeat", "ble-sighting"), 404, "Unknown endpoint")
+        lat, lon = number(b, "lat", -90, 90), number(b, "lon", -180, 180)
+        acc = number(b, "accuracy", 0, 100000)
+        rssi = None
+        if action == "ble-sighting":
+            target = self.one("SELECT * FROM devices WHERE hardware_id=? AND owner=?",
+                              field(b, "target_hardware_id"), d["owner"])
+            if not target or target["id"] == device or now-(target["last_seen"] or 0) <= 6:
+                return {}
+            device, source = target["id"], "ble_relay"
+            rssi = number(b, "rssi", -150, 0)
+            self.event(device, "BLE_RELAY", f"Nearby phone · {rssi} dBm", lat, lon)
+        else:
+            source = "gps"
+            state = field(b, "state")
+            count = number(b, "wipe_count", d["wipe_count"], 2**31)
+            require(type(count) is int and state in ("active", "locked", "frp_locked", "stolen")
+                    and b.get("source", "gps") == source)
+            run("UPDATE devices SET last_seen=?,battery=?,network=?,state=?,wipe_count=?,stolen=?,alarm=? WHERE id=?",
+                (now, number(b, "battery", 0, 100), field(b, "network"), state, count,
+                 bool(b.get("stolen", state == "stolen")), bool(b.get("alarm")), device))
+            if b.get("event"):
+                self.event(device, field(b, "event"), "GPS fix · "+state, lat, lon)
+        run("INSERT INTO locations VALUES(NULL,?,?,?,?,?,?,?)", (device, now, lat, lon, acc, source, rssi))
+        run("UPDATE devices SET lat=?,lon=?,accuracy=?,source=?,fix_at=? WHERE id=?", (lat, lon, acc, source, now, device))
+        return {} if rssi is not None else dict(state=state, wipe_count=count)
+
+
+def make_server(host="0.0.0.0", port=8000, database="aegis.db"):
+    http = ThreadingHTTPServer((host, port), Handler)
+    http.lock = threading.Lock()
+    db = http.db = sqlite3.connect(database, check_same_thread=False)
+    db.row_factory = sqlite3.Row
+    db.executescript(SCHEMA)
+    with db:
+        salt = secrets.token_bytes(16)
+        db.execute("INSERT OR IGNORE INTO owners VALUES(NULL,?,?,?)", (DEMO, salt, password("demo1234", salt)))
+    return http
+
+
+if __name__ == "__main__":
+    with make_server(port=int(os.getenv("PORT", "8000")), database=os.getenv("AEGIS_DB", "aegis.db")) as server:
+        print("AegisOS listening", server.server_address, flush=True)
+        server.serve_forever()

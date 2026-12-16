@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AegisOS · Recovery console</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script async src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<template id="logo"><span class="brand"><svg width="32" height="36" viewBox="0 0 32 36" fill="none"><path fill="#16c7a1" d="M16 1 31 7v10q0 11-15 18Q1 28 1 17V7Z"/><path d="m8 23 8-15 8 15-8-4Z" fill="#072c36"/></svg>Aegis<b>OS</b></span></template>
+<section id="auth">
+<div class="hero">
+<div class="logo"></div>
+<svg class="art" viewBox="0 0 620 400" aria-hidden="true">
+<defs><pattern id="grid" width="38" height="38" patternUnits="userSpaceOnUse"><path d="M38 0H0V38" stroke="#619499" opacity=".3" fill="none"/></pattern>
+<radialGradient id="radar"><stop stop-color="#11dfa4" stop-opacity=".24"/><stop offset="1" stop-color="#11dfa4" stop-opacity="0"/></radialGradient></defs>
+<rect width="620" height="400" fill="url(#grid)"/>
+<g transform="translate(355 175)" fill="none" stroke="#32d7b0" stroke-opacity=".34">
+<circle r="198" fill="url(#radar)"/><circle r="150"/><circle r="102"/><circle r="54"/>
+<path d="M0 -198V198M-198 0H198" stroke-dasharray="3 6"/>
+<path d="M0 0 116 -160A198 198 0 0 0 0 -198Z" fill="#19cba5" opacity=".13"/>
+</g>
+<path d="M0 305H115L180 240H264L302 202H328L355 175" stroke="#3de8be" stroke-width="3" fill="none" stroke-dasharray="7 6"/>
+<g fill="#43f0c5"><circle cx="115" cy="305" r="6"/><circle cx="264" cy="240" r="6"/>
+<path d="M355 175Q319 138 319 116a36 36 0 1 1 72 0Q391 138 355 175"/></g>
+<circle cx="355" cy="116" r="14" fill="#0a3540"/>
+<text x="370" y="204" fill="#a4eedb" font-family="monospace" font-size="13">1.2921° S  36.8219° E</text>
+</svg>
+<div><small>DEVICE RECOVERY LAB</small><h1>Follow a phone<br>through a reset.</h1>
+<p>Simulate a wipe, watch the device reconnect, and see nearby phones relay its location.</p></div>
+</div>
+<div class="entry"><form id="account">
+<div class="logo mobile"></div><small>OWNER CONSOLE</small><h2 id="welcome">Welcome back</h2>
+<div class="tabs"><button type="button" id="login" class="selected">Sign in</button><button type="button" id="register">Register</button></div>
+<label>Email address<input id="email" type="email" autocomplete="username" required placeholder="you@example.com"></label>
+<label>Password<input id="password" type="password" autocomplete="current-password" minlength="8" required placeholder="At least 8 characters"></label>
+<p id="error" role="alert"></p>
+<button id="submit" class="primary">Sign in</button>
+<button id="demo" type="button">Use demo account</button>
+<p class="note">Simulation only · No real devices or GPS data</p>
+</form></div>
+</section>
+<section id="console" hidden>
+<header><div class="logo"></div><span class="lab">SIMULATOR</span><span id="owner"></span><button id="logout">Sign out</button></header>
+<main>
+<div class="heading"><h1>Recovery console</h1><span id="sync"></span></div>
+<div class="layout">
+<aside>
+<article><h3>Devices <span id="total"></span></h3><div id="devices"></div></article>
+<article class="bound"><div id="detail"></div><h4>Remote actions</h4><div id="actions"></div></article>
+</aside>
+<div class="bound">
+<article class="mapbox">
+<div id="map"></div><canvas id="gridmap" hidden></canvas>
+<span id="badge"></span><button id="center" aria-label="Recenter map">◎ Recenter</button>
+<div id="coords"></div>
+</article>
+<div class="feeds"><article><h3>Event feed</h3><div id="events"></div></article>
+<article><h3>Recent locations</h3><div id="locations"></div></article></div>
+</div>
+<article id="empty" hidden><h2>Enrol your first phone</h2><p>Start agent.py with your owner email and password in a fresh simulator directory.</p></article>
+</div>
+</main></section>
+<dialog id="confirm"><h2>Factory wipe?</h2><p id="target"></p><p>This erases the simulated userdata, including the profile and photos. Firmware identity and tracking survive. Setup stays locked until you select Unlock.</p><form method="dialog"><button>Cancel</button><button value="wipe" class="danger">Erase userdata</button></form></dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>
