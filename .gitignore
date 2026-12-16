@@ -4,3 +4,11 @@ __pycache__/
 *.py[cod]
 *.log
 *.pid
+.deps/
+.tools/
+.private/
+.gradle/
+.kotlin/
+build/
+local.properties
+*.apk

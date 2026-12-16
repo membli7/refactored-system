@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AegisOS · Private recovery</title><link rel="stylesheet" href="/private.css">
+<script defer src="/private.js"></script>
+<body><header>Aegis<b>OS</b> · Private recovery</header>
+<main>
+<form class="compact" id="login">
+<small>Owner console</small><h1>Sign in</h1>
+<label>Email<input id="email" type="email" autocomplete="username" required></label>
+<label>Password<input id="pw" type="password" autocomplete="current-password" required></label>
+<label>Authenticator code<input id="otp" inputmode="numeric" pattern="[0-9]{6}" required autocomplete="one-time-code"></label>
+<button>Sign in</button></form>
+<p id="error" role="alert"></p>
+<div id="home" hidden>
+<div class="bar"><div><small id="account"></small><h1>My phones</h1></div><div>
+<button class="quiet" id="revoke">Sign out other sessions</button>
+<button class="quiet" id="logout">Sign out</button>
+<button id="pair">Pair Android</button></div></div>
+<section id="qr" hidden><div class="bar"><div><h2>Connect your phone</h2>
+<p>Scan in Chrome or open <strong id="url"></strong> on Android and enter this code.</p>
+<h2 id="code"></h2><p id="hint"></p><p>Single use · Expires at <span id="expiry"></span></p>
+<button class="quiet" id="close">Hide code</button></div><canvas id="canvas"></canvas></div></section>
+<div id="devices"></div>
+<details><summary>Recovery activity</summary><div id="audit"></div></details>
+</div>
+</main></body></html>

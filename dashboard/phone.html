@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AegisOS · Share location</title><link rel="stylesheet" href="/private.css">
+<script defer src="/phone.js"></script>
+<body><header>Aegis<b>OS</b> · Android</header>
+<main class="compact">
+<section id="pair">
+<small>Private pairing</small><h1>Connect this phone</h1>
+<label>Laptop pairing code<input id="code" autocomplete="off" maxlength="16" spellcheck="false"></label>
+<button id="check">Check owner</button>
+</section>
+<section id="share" hidden>
+<small>Personal device · Managed by</small><h2 id="owner"></h2>
+<p>Sharing sends your location, accuracy, capture time, battery and network information to this owner. Keep this page visible. Pending fixes stay on this phone until synced or cleared.</p>
+<button id="confirm" hidden>Pair with this owner</button>
+<button id="start" hidden>Start sharing</button>
+<button id="stop" hidden>Stop sharing</button>
+<p id="sync"></p><button class="quiet" id="forget">Forget pairing and clear queue</button>
+</section><p id="status" role="status"></p>
+</main></body></html>

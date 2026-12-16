@@ -53,6 +53,8 @@ Keep the organizational asset record on the server. Treat each new enrolment as 
 
 ### Phase 1 — Connect a real Android phone
 
+**In progress** — [Private browser pilot](PAIR_ANDROID.md) implements pairing, signed reports, offline queuing and the private owner dashboard. The native foreground service, Keystore integration, hosted backend and on-device acceptance remain open.
+
 Build a Kotlin app in Android Studio and connect it to a test instance of the existing backend.
 
 - Request appropriate location permissions and show a visible notification while reporting.
@@ -151,7 +153,7 @@ Keep passwords, device secrets and recovery codes out of this document.
 
 ### Set up recovery before the phone goes missing
 
-Google Find Hub is the available personal recovery option. It links the phone through the Google Account signed in on the phone. The current AegisOS dashboard displays simulated devices only.
+Google Find Hub is the available personal recovery option. It links the phone through the Google Account signed in on the phone. The AegisOS simulator displays synthetic devices only. The separate browser pilot requires an active phone page and reachable server.
 
 1. On the Android phone, confirm the Google Account, set a screen lock and enable Location and Bluetooth.
 2. In Settings, search for **Find Hub** and enable **Allow device to be located**. Review **Find your offline devices** and choose the network setting you are comfortable with. Menu names vary by Android version.

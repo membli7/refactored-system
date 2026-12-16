@@ -1,5 +1,9 @@
 # AegisOS
 
+**Real Android phone** — [Start the private Phase 1 browser test](PAIR_ANDROID.md). This separate console supports opt-in, foreground location sharing over a USB-forwarded connection or a configured HTTPS origin.
+
+## Simulator
+
 A Python phone recovery lab. Simulate two phones in Nairobi, erase the demo phone’s sample data and watch it keep sending synthetic coordinates from a locked setup screen. GPS, the hardware keystore, BLE, the alarm and the operating system are all simulated. No real phone or device permissions are involved.
 
 See the [Android hardware roadmap](ANDROID_ROADMAP.md) for the proposed transition from simulation to a managed test phone.
