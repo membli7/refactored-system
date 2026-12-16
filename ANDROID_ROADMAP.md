@@ -91,6 +91,8 @@ Android’s [FRP policy](https://developer.android.com/reference/android/app/adm
 
 ### Phase 3 — Verify post-reset recovery
 
+**Software pilot implemented locally. Physical acceptance remains open.** The [reset trial guide](RESET_TRIAL.md) covers supervised re-pairing, provider checks, key retirement and the owner timeline. Connected and delayed setup have been exercised with synthetic data. The app does not initiate resets or provision itself.
+
 Confirm that an authorized reseller has registered the phone and that a Zero-touch configuration is assigned. A compatible Android version alone is insufficient. Follow [Google’s Zero-touch guidance for IT administrators](https://support.google.com/work/android/answer/7514005?hl=en).
 
 Use only a dedicated test phone approved for erasure. Back up anything needed and verify access to authorized recovery accounts before testing.

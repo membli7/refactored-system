@@ -1,4 +1,4 @@
-import {capabilities,dispatch} from "./management.mjs";
+import {capabilities,dispatch,verifyAssignment} from "./management.mjs";
 const encode = s => new TextEncoder().encode(s);
 const hex = bytes => Array.from(new Uint8Array(bytes), x => x.toString(16).padStart(2,"0")).join("");
 const token = () => hex(crypto.getRandomValues(new Uint8Array(32)));
@@ -18,8 +18,12 @@ export async function otp(secret, step) {
 }
 async function verify(pub, sig, data) {
   try {
-    const key = await crypto.subtle.importKey("spki",decode(pub),{name:"ECDSA",namedCurve:"P-256"},false,["verify"]);
+    const key = await crypto.subtle.importKey("spki",decode(pub),{name:"ECDSA",namedCurve:"P-256"},true,["verify"]);
     check(await crypto.subtle.verify({name:"ECDSA",hash:"SHA-256"},key,decode(sig),encode(data)),403);
+    if (data.startsWith("/pair\n")) {
+      const canonical=await crypto.subtle.exportKey("spki",key);
+      check(pub===btoa(String.fromCharCode(...new Uint8Array(canonical))),403);
+    }
   } catch { throw 403; }
 }
 async function route(req,env) {
@@ -71,14 +75,18 @@ async function route(req,env) {
     check(row.email===b.owner,401);
     await verify(field(b.key),req.headers.get("X-Signature"),p+"\n"+raw);
     const device = token();
-    const paired = await first("INSERT OR IGNORE INTO phones(id,email,name,pub,pairing) SELECT ?,email,?,?,hash FROM codes WHERE hash=? AND email=? AND expires>unixepoch() RETURNING id",
-      device,field(b.model,128),b.key,code,b.owner);
+    const paired = await first(`INSERT OR IGNORE INTO phones(id,email,name,pub,pairing)
+      SELECT ?,email,?,?,hash FROM codes WHERE hash=? AND email=? AND expires>unixepoch()
+      AND NOT EXISTS(SELECT 1 FROM retired_keys WHERE pub=?) RETURNING id`,
+      device,field(b.model,128),b.key,code,b.owner,b.key);
     check(paired,409);
     return {device};
   }
   if (post && p==="/fix") {
     const id=field(b.device,64);
-    const phone=await first("SELECT pub,seq,last_hash FROM phones WHERE id=?",id);
+    const phone=await first(`SELECT pub,seq,last_hash,
+      (SELECT verified FROM trials WHERE candidate=phones.id) verified
+      FROM phones WHERE id=? AND pub NOT IN (SELECT pub FROM retired_keys)`,id);
     check(phone,401);
     await verify(phone.pub,req.headers.get("X-Signature"),p+"\n"+raw);
     const digest=await hash(raw);
@@ -90,8 +98,16 @@ async function route(req,env) {
     check(["gps","network","fused"].includes(b.source) && ["mobile","Wi-Fi","offline","other"].includes(b.network));
     const {lat,lon,accuracy,network,source,battery,at,seq}=b;
     const body=JSON.stringify({lat,lon,accuracy,network,source,battery,at});
-    const update=await first("UPDATE phones SET seq=?,last_hash=?,last_seen=?,received=?,latest=CASE WHEN coalesce(fix_at,0)<=? THEN ? ELSE latest END,fix_at=max(coalesce(fix_at,0),?) WHERE id=? AND seq=? RETURNING seq",
-        seq,digest,now,body,at,body,at,id,seq-1);
+    // Consume stale queued samples without treating them as recovery or blocking the queue.
+    const stale=phone.verified!=null && at<=phone.verified;
+    const received=Date.now()/1000;
+    // A small clock lead should retry later, not terminate the Android queue.
+    if (phone.verified!=null) check(at<=received,503);
+    const update=await first(`UPDATE phones SET seq=?,last_hash=?,last_seen=coalesce(?,last_seen),received=?,
+      latest=CASE WHEN coalesce(fix_at,0)<=? THEN ? ELSE latest END,fix_at=max(coalesce(fix_at,0),?)
+      WHERE id=? AND seq=? AND pub NOT IN (SELECT pub FROM retired_keys)
+      AND (SELECT verified FROM trials WHERE candidate=phones.id) IS ? RETURNING seq`,
+        seq,digest,stale?null:received,stale?null:body,stale?0:at,body,stale?0:at,id,seq-1,phone.verified);
     check(update,409);
     return {seq};
   }
@@ -123,10 +139,41 @@ async function route(req,env) {
       (SELECT json_group_array(json_object('at',at,'action',action,'status',status,'detail',detail))
        FROM (SELECT * FROM commands WHERE binding=m.binding AND email=p.email ORDER BY at DESC,rowid DESC LIMIT 5)) history
       FROM phones p LEFT JOIN managed m ON m.device=p.id AND m.email=p.email WHERE p.email=?`,email);
-    return rows.map(({latest,binding,asset,capabilities:allowed,history,...d})=>({
-      ...d,...JSON.parse(latest),live:!!d.fix_at && now-d.fix_at<=90,
-      management:binding ? {binding,asset,actions:capabilities(env,{capabilities:allowed}),history:JSON.parse(history)} : undefined
-    }));
+    const trials=await list(`SELECT current_device,model,build,scenario,started,baseline,reset_at,method,
+      connected,provisioning,verified,first_fix,uploaded,first_fix-baseline AS gap,
+      candidate IS NOT NULL AS ready FROM trials JOIN phones ON current_device=phones.id
+      WHERE email=? ORDER BY started DESC,trials.rowid DESC`,email);
+    return rows.map(({latest,binding,asset,capabilities:allowed,history,...d})=>{
+      const recovery=trials.filter(t=>t.current_device===d.id);
+      const waiting=recovery.length>0 && !recovery[0].first_fix;
+      return {...d,...JSON.parse(latest),recovery,live:!waiting && !!d.fix_at && now-d.fix_at<=90,
+        management:binding ? {binding,asset,actions:waiting && !recovery[0].verified ? [] : capabilities(env,{capabilities:allowed}),history:JSON.parse(history)} : undefined};
+    });
+  }
+  const recovery=p.match(/^\/api\/devices\/([0-9a-f]{64})\/verify-recovery$/);
+  if (post && recovery) {
+    const row=await first(`SELECT m.serial,m.asset,m.binding,t.remote,t.registered,t.candidate
+      FROM managed m JOIN trials t ON m.binding=t.binding
+      WHERE m.email=? AND m.device=? AND t.original=m.device AND t.verified IS NULL`,email,recovery[1]);
+    check(row,404);
+    check(row.binding===b.binding && row.candidate && row.remote && row.registered,409);
+    check(await verifyAssignment(env,row),412);
+    const result=await first(`UPDATE trials SET verified=?
+      WHERE binding=? AND candidate=? AND remote=? AND registered=? AND verified IS NULL
+      AND started<=reset_at AND reset_at<=connected AND connected<=provisioning AND provisioning<=unixepoch()
+      AND length(trim(method))>0 AND length(trim(evidence))>0
+      AND CAST(registered AS INTEGER) BETWEEN provisioning*1000 AND (unixepoch()+1)*1000
+      AND EXISTS(SELECT 1 FROM managed m WHERE m.binding=trials.binding AND m.email=?
+        AND m.device=original AND m.serial=? AND m.asset=? AND CAST(m.registered AS INTEGER)<CAST(trials.registered AS INTEGER))
+      AND EXISTS(SELECT 1 FROM phones p JOIN audit a ON a.device=p.id
+        WHERE p.id=candidate AND p.email=? AND p.seq=0 AND a.action='paired'
+        AND a.at>=provisioning AND a.at>=CAST(trials.registered AS INTEGER)/1000
+        AND p.pub NOT IN (SELECT pub FROM retired_keys))
+      AND NOT EXISTS(SELECT 1 FROM managed WHERE device=candidate OR (remote=trials.remote AND binding<>trials.binding))
+      AND EXISTS(SELECT 1 FROM sessions WHERE hash=? AND email=? AND expires>unixepoch())
+      RETURNING verified`,Date.now()/1000,row.binding,row.candidate,row.remote,row.registered,email,row.serial,row.asset,email,session,email);
+    check(result,409);
+    return result;
   }
   const command=p.match(/^\/api\/devices\/([0-9a-f]{64})\/commands$/);
   if (post && command) {

@@ -171,6 +171,14 @@ test("Console limits controls to enabled actions and shows pending and final res
     sessionStorage:{getItem:()=>null},setInterval:()=>{}
   };
   runInNewContext(readFileSync(new URL("../dashboard/private.js",import.meta.url),"utf8"),context);
+  const card=element("section");
+  context.showRecovery(card,{management:{},recovery:[
+    {scenario:"delayed",baseline:1,started:2,ready:true},
+    {scenario:"connected",baseline:1,first_fix:12,uploaded:20,gap:11}
+  ]});
+  assert.equal(card.children[0].children.at(-1).textContent,"Verify re-enrolment");
+  assert.match(card.children[1].children[0].textContent,/11.0 s/);
+  assert.match(card.children[1].children.at(-1).textContent,/19.0 s/);
   for (const status of ["pending","confirmed","failed","uncertain"]) {
     const card=element("section");
     const management={asset:"LAB7",actions:["lock"],history:[{action:"lock",status,detail:"Checked",at:1}]};
@@ -179,4 +187,122 @@ test("Console limits controls to enabled actions and shows pending and final res
     assert.deepEqual(card.children.filter(c=>c.tag==="button").map(c=>c.textContent),busy?[]:["Lock"]);
     assert.ok(card.children.at(-1).textContent.includes(status));
   }
+});
+
+test("Connected and delayed reset trials rotate keys, preserve history and measure fresh recovery",async t=>{
+  const db=new DatabaseSync(":memory:");
+  t.after(()=>db.close());
+  db.exec(readFileSync(new URL("./schema.sql",import.meta.url),"utf8"));
+  let now=Math.floor(Date.now()/1000)-3600;
+  db.function("unixepoch",()=>now);
+  t.mock.method(Date,"now",()=>now*1000);
+  const env={MDM_ENABLED:"true",MDM_TOKEN:"test",MDM_REGION:"com",DB:{
+    prepare(sql){return {bind(...args){
+      const statement=db.prepare(sql);
+      return {first:()=>statement.get(...args),all:()=>({results:statement.all(...args)})};
+    }};}
+  }};
+  const provider={os:{platform_type:"android"},managed_status:2,owned_by:"1",serial_number:"TEST",asset_tag:"LAB"};
+  t.mock.method(globalThis,"fetch",async(url,options)=>{
+    assert.equal(options.method,undefined);
+    assert.match(url,/\/devices\/222$/);
+    return Response.json(provider);
+  });
+  const owner="a".repeat(64),other="b".repeat(64);
+  for(const email of [owner,other]){
+    db.prepare("INSERT INTO owner(email,verifier,factor) VALUES(?,'x','x')").run(email);
+    db.prepare("INSERT INTO sessions VALUES(?,?,?)").run(await hash(email),email,now+8000);
+  }
+  const b64=data=>Buffer.from(data).toString("base64");
+  async function call(path,data,status=200,key,session=owner) {
+    const body=JSON.stringify(data);
+    const headers={Authorization:"Bearer "+session};
+    if(key) headers["X-Signature"]=b64(await crypto.subtle.sign({name:"ECDSA",hash:"SHA-256"},
+      key.privateKey,new TextEncoder().encode(path+"\n"+body)));
+    const response=await worker.fetch(new Request("https://test.example"+path,
+      {headers,method:data?"POST":"GET",body}),env);
+    assert.equal(response.status,status,path);
+    return response.json();
+  }
+  async function pair(key,status=200) {
+    key??=await crypto.subtle.generateKey({name:"ECDSA",namedCurve:"P-256"},false,["sign","verify"]);
+    const code=crypto.randomUUID();
+    db.prepare("INSERT OR REPLACE INTO codes VALUES(?,?,?)").run(await hash(code),owner,now+60);
+    const body={model:"Test phone",owner,code,key:b64(await crypto.subtle.exportKey("spki",key.publicKey))};
+    return {...await call("/pair",body,status,key),key};
+  }
+  const fix=(phone,seq,at,status=200)=>call("/fix",{device:phone.device,seq,at,lat:1,lon:2,
+    accuracy:4,source:"gps",network:"mobile"},status,phone.key);
+  const list=()=>call("/api/devices");
+  let phone=await pair();
+  db.prepare("INSERT INTO managed(device,email,asset,remote,serial,registered,capabilities) VALUES(?,?,'LAB','111','TEST','1000','[\"lock\"]')").run(phone.device,owner);
+  await fix(phone,1,now);
+  for(const delay of [0,600]){
+    const old=phone;
+    const {binding}=(await list())[0].management;
+    const path="/api/devices/"+old.device;
+    const verify=(status,session)=>call(path+"/verify-recovery",{binding},status,null,session);
+    const start=++now;
+    db.prepare("INSERT INTO trials(original,binding,build,scenario) VALUES(?,?,'Android test',?)")
+      .run(old.device,binding,delay?"delayed":"connected");
+    assert.equal((await list())[0].live,false);
+    await fix(old,2,now,401);
+    await call(path+"/commands",{binding,action:"lock"},409);
+    await verify(409);
+    now+=delay+5;
+    provider.registered_time=String(now*1000);
+    phone=await pair();
+    db.prepare(`UPDATE trials SET reset_at=?,method='Settings',connected=?,provisioning=?,
+      candidate=?,remote='222',registered=?,evidence='lab record' WHERE original=?`)
+      .run(start+1,now-1,now,phone.device,provider.registered_time,old.device);
+    await verify(404,other);
+    assert.deepEqual(await call("/api/devices",undefined,200,null,other),[]);
+    provider.serial_number="wrong";
+    await verify(412);
+    provider.serial_number="TEST";
+    if (!delay) {
+      db.prepare("UPDATE trials SET candidate=? WHERE original=?").run(old.device,old.device);
+      await verify(409);
+      db.prepare("UPDATE trials SET candidate=? WHERE original=?").run(phone.device,old.device);
+    } else {
+      assert.throws(()=>db.prepare("UPDATE trials SET candidate=? WHERE original=?").run(old.device,old.device),/UNIQUE/);
+    }
+    db.prepare("UPDATE phones SET email=? WHERE id=?").run(other,phone.device);
+    await verify(409);
+    db.prepare("UPDATE phones SET email=? WHERE id=?").run(owner,phone.device);
+    db.prepare("UPDATE trials SET reset_at=? WHERE original=?").run(start-1,old.device);
+    await verify(409);
+    db.prepare("UPDATE trials SET reset_at=? WHERE original=?").run(start+1,old.device);
+    now++;
+    const {verified}=await verify(200);
+    await verify(404);
+    await fix(old,2,now,401);
+    await fix({...phone,key:old.key},1,now,403);
+    await pair(old.key,409);
+    const [current]=await list();
+    assert.equal(current.id,phone.device);
+    assert.notEqual(current.management.binding,binding);
+    assert.equal(current.management.asset,"LAB");
+    assert.equal(current.live,false);
+    assert.equal(current.fix_at,current.recovery[0].baseline);
+    await fix(phone,1,verified+1,503);
+    await fix(phone,1,verified-1);
+    assert.equal((await list())[0].recovery[0].gap,null);
+    now+=9;
+    await fix(phone,2,verified+2);
+    await fix(phone,2,verified+2);
+    await fix(phone,3,now);
+    const [recovered]=await list();
+    assert.equal(recovered.live,true);
+    assert.equal(recovered.recovery[0].first_fix,verified+2);
+    assert.equal(recovered.recovery[0].uploaded,now);
+    assert.equal(recovered.recovery[0].gap,verified+2-current.fix_at);
+    assert.equal(recovered.recovery.length,delay?2:1);
+    assert.equal((await call("/api/devices/"+phone.device+"/history")).length,delay?5:3);
+  }
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(),[]);
+  db.prepare("DELETE FROM phones WHERE id=?").run(phone.device);
+  assert.equal(db.prepare("SELECT count(*) n FROM trials").get().n,0);
+  assert.equal(db.prepare("SELECT count(*) n FROM fixes").get().n,0);
+  assert.equal(db.prepare("SELECT count(*) n FROM retired_keys").get().n,2);
 });

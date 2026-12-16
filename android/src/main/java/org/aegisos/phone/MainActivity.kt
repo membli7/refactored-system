@@ -55,8 +55,10 @@ class MainActivity : Activity() {
             }
             return
         }
-        label("Personal device managed by " + prefs.getString("owner", "") +
+        label("Paired with " + prefs.getString("owner", "") +
             "\n" + prefs.getString("url", "") + "\nHardware-backed key: " + prefs.getBoolean("hardware", false))
+        label("Pairing ID\n" + prefs.getString("device", ""), 14f)
+        label("After a managed reset, have your administrator verify this ID before you start sharing.", 14f)
         label("While sharing, send location, accuracy, time, battery and connection type to this owner. Offline fixes upload when connected. Mobile data may apply.")
         button("Start sharing") {
             val permissions = mutableListOf(ACCESS_COARSE_LOCATION, ACCESS_FINE_LOCATION)

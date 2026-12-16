@@ -14,6 +14,7 @@ class Reporter : Service(), LocationListener {
     private lateinit var manager: LocationManager
     @Volatile private var stopped = false
     private var previous = -30000L
+    private var sharingStarted = Long.MAX_VALUE
     private lateinit var id: String
     private val retry = object : Runnable {
         override fun run() {
@@ -40,6 +41,7 @@ class Reporter : Service(), LocationListener {
             .addAction(Notification.Action.Builder(null,"Stop",stop).build()).build()
         try {
             startForeground(7, notification)
+            sharingStarted = SystemClock.elapsedRealtimeNanos()
             manager = getSystemService(LocationManager::class.java)
             thread.start()
             worker = Handler(thread.looper)
@@ -67,6 +69,8 @@ class Reporter : Service(), LocationListener {
     override fun onProviderEnabled(provider: String) {}
     override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
     override fun onLocationChanged(location: Location) {
+        // A provider may initially deliver a cached position from before consent.
+        if (location.elapsedRealtimeNanos <= sharingStarted) return
         if (stopped || !location.hasAccuracy() || location.elapsedRealtimeNanos/1000000-previous < 30000) return
         val tail = prefs.getLong("tail",0)
         if (tail - prefs.getLong("head",0) >= 500) {

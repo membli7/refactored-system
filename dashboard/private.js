@@ -96,9 +96,45 @@ function managedControls(card,d) {
   }
   return busy;
 }
+function showRecovery(card,d) {
+  for (const trial of d.recovery || []) {
+    const block = add(card,"details","");
+    block.open = trial === d.recovery[0];
+    const gap = trial.gap == null ? "Waiting for a fresh fix" : "Capture gap · "+trial.gap.toFixed(1)+" s";
+    add(block,"summary","Reset trial · "+trial.scenario+" · "+gap);
+    add(block,"p",trial.model+" · "+trial.build+" · "+(trial.method || "Reset method pending"));
+    const events = add(block,"ol","");
+    for (const [label,time] of [
+      ["Last pre-reset fix",trial.baseline],["Old key revoked",trial.started],
+      ["Reset",trial.reset_at],["Connected",trial.connected],["Provisioning started",trial.provisioning],
+      ["New pairing verified",trial.verified],["First new fix",trial.first_fix],["Received",trial.uploaded]
+    ]) {
+      if (time!=null) add(events,"li",label+" · "+date(time));
+    }
+    if (trial.first_fix!=null) {
+      add(block,"p","Time from last pre-reset capture to receipt · "+(trial.uploaded-trial.baseline).toFixed(1)+" s");
+    } else if (trial.verified) {
+      add(block,"p","On the verified phone, choose Start sharing and allow location and notifications.");
+    } else if (trial.ready && d.management) {
+      const button=add(block,"button","Verify re-enrolment");
+      button.onclick=action(async()=>{
+        button.disabled=true;
+        try {
+          await api("devices/"+d.id+"/verify-recovery","POST",{binding:d.management.binding});
+          await refresh();
+        } catch (error) {
+          throw new Error("Verification incomplete. Check the administrator record and provider assignment. "+error.message);
+        } finally { button.disabled=false; }
+      });
+    } else {
+      add(block,"p","Waiting for administrator approval of the new pairing. Leave sharing off.");
+    }
+  }
+}
 function show(d) {
   const card = add($("devices"),"section","");
-  add(card,"small",!d.fix_at ? "Waiting for first fix" : d.live ? "Recent fix · within 90 seconds" : "Last known · stale",d.live ? "" : "stale");
+  const recovering = d.recovery?.length && !d.recovery[0].first_fix;
+  add(card,"small",recovering ? "Last known · before reset" : !d.fix_at ? "Waiting for first fix" : d.live ? "Recent fix · within 90 seconds" : "Last known · stale",d.live ? "" : "stale");
   add(card,"h2",d.name+" · "+d.id.slice(0,6));
   if (d.fix_at) {
     const coords = d.lat.toFixed(6)+", "+d.lon.toFixed(6);
@@ -117,9 +153,10 @@ function show(d) {
       for (const f of fixes) add(history,"p",date(f.at)+" · "+f.lat.toFixed(6)+", "+f.lon.toFixed(6)+" · ±"+Math.ceil(f.accuracy)+" m");
     });
   }
+  showRecovery(card,d);
   if (d.management && managedControls(card,d)) return;
   add(card,"button","Unlink","quiet").onclick = action(async () => {
-    if (confirm("Revoke this phone and delete its uploaded location history?")) {
+    if (confirm("Revoke this phone and delete its uploaded location history and reset trials?")) {
       await api("devices/"+d.id,"DELETE");
       previous = null;
       await refresh();
