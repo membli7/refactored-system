@@ -21,3 +21,6 @@ p{color:#46616b;overflow-wrap:anywhere}
 canvas{max-width:100%;height:auto}
 summary{cursor:pointer;font-weight:650}
 #code{font-family:monospace;letter-spacing:2px}
+dialog{width:min(94%,460px);border:0;border-radius:16px;padding:0;color:inherit}
+dialog form{margin:0}
+dialog::backdrop{background:#092e3980}

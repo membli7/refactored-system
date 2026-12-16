@@ -69,7 +69,7 @@ Build a Kotlin app in Android Studio and connect it to a test instance of the ex
 
 ### Phase 2 — Add enterprise management
 
-Choose an EMM provider that supports fully managed company-owned devices, Zero-touch enrolment, managed app distribution and Lost Mode. Confirm its API access and licensing before building the integration.
+**Pilot implemented locally, hardware acceptance open.** The [enterprise recovery runbook](ENTERPRISE_ANDROID.md) covers the ManageEngine Mobile Device Manager Plus Cloud adapter. Confirm tenant licensing, API access, fully managed Android support, Zero-touch and managed app distribution before enabling it. Command completion requires administrator verification. Erasure is a review request only.
 
 | Simulator feature | Proposed Android equivalent |
 | --- | --- |

@@ -3,6 +3,7 @@ const $ = id => document.getElementById(id);
 const date = t => t ? new Date(t*1000).toLocaleString() : "Never";
 let token = sessionStorage.getItem("owner"), expiry, refreshing = false, previous;
 function signedOut() {
+  document.getElementById("recovery")?.close();
   token = null;
   sessionStorage.clear();
   $("home").hidden = true;
@@ -39,6 +40,62 @@ function add(parent, tag, text, style="") {
   parent.append(node);
   return node;
 }
+const commands = {ring:"Ring",lock:"Lock",lost:"Start Lost Mode",recover:"End Lost Mode",erase:"Request erasure"};
+function confirmCommand(d,key) {
+  const {asset,binding} = d.management;
+  const dialog = add(document.body,"dialog","");
+  dialog.id = "recovery";
+  dialog.onclose = () => dialog.remove();
+  const form = add(dialog,"form","");
+  add(form,"h2",commands[key]+" · "+asset);
+  add(form,"p",d.name+" · "+d.id.slice(0,6));
+  const data = {binding,action:key};
+  if (key==="erase") {
+    add(form,"p","An administrator must review this request. Erasing removes phone data and stops reporting. Use a new authenticator code.","stale");
+    for (const [name,label] of [["confirm","Type ERASE "+asset],["password","Owner key"],["otp","Authenticator code"]]) {
+      const input = add(add(form,"label",label),"input","");
+      input.name = name;
+      input.type = name==="password" ? "password" : "text";
+      input.autocomplete = name==="otp" ? "one-time-code" : "off";
+      input.required = true;
+    }
+  } else {
+    add(form,"p","Send this command to the managed phone? Check recovery activity for the result.");
+  }
+  const cancel = add(form,"button","Cancel","quiet");
+  cancel.type = "button";
+  cancel.onclick = () => dialog.close();
+  const submit = add(form,"button",commands[key]);
+  form.onsubmit = action(async () => {
+    submit.disabled = true;
+    Object.assign(data,Object.fromEntries(new FormData(form)));
+    dialog.close();
+    try {
+      await api("devices/"+d.id+"/commands","POST",data);
+    } catch (error) {
+      if (error.message.includes("(403)")) throw new Error("Check permission and use a fresh authenticator code for erasure.");
+      if (error.message.includes("(400)")) throw new Error("Check the asset confirmation and required fields.");
+      throw new Error("Check recovery activity before retrying. "+error.message);
+    }
+    await refresh();
+  });
+  dialog.showModal();
+}
+function managedControls(card,d) {
+  const {asset,actions,history} = d.management;
+  add(card,"h3","Managed recovery · "+asset);
+  const busy = history.length && !["failed","confirmed"].includes(history[0].status);
+  if (!actions.length) add(card,"p","No recovery actions enabled.");
+  if (busy) add(card,"p","Resolve the current request before sending another command or unlinking.");
+  else for (const key of actions) {
+    add(card,"button",commands[key],key==="erase" ? "quiet stale" : "").onclick = () => confirmCommand(d,key);
+  }
+  for (const item of history) {
+    add(card,"p",date(item.at)+" · "+commands[item.action]+" · "+item.status+" · "+item.detail,
+      ["failed","uncertain"].includes(item.status) ? "stale" : "");
+  }
+  return busy;
+}
 function show(d) {
   const card = add($("devices"),"section","");
   add(card,"small",!d.fix_at ? "Waiting for first fix" : d.live ? "Recent fix · within 90 seconds" : "Last known · stale",d.live ? "" : "stale");
@@ -60,6 +117,7 @@ function show(d) {
       for (const f of fixes) add(history,"p",date(f.at)+" · "+f.lat.toFixed(6)+", "+f.lon.toFixed(6)+" · ±"+Math.ceil(f.accuracy)+" m");
     });
   }
+  if (d.management && managedControls(card,d)) return;
   add(card,"button","Unlink","quiet").onclick = action(async () => {
     if (confirm("Revoke this phone and delete its uploaded location history?")) {
       await api("devices/"+d.id,"DELETE");
@@ -76,7 +134,6 @@ async function refresh() {
     const devices = await api("devices");
     const audit = await api("audit");
     if (session !== token) return;
-    $("error").textContent = "";
     const snapshot = JSON.stringify([devices,audit]);
     if (snapshot === previous) return;
     previous = snapshot;

@@ -1,3 +1,4 @@
+import {capabilities,dispatch} from "./management.mjs";
 const encode = s => new TextEncoder().encode(s);
 const hex = bytes => Array.from(new Uint8Array(bytes), x => x.toString(16).padStart(2,"0")).join("");
 const token = () => hex(crypto.getRandomValues(new Uint8Array(32)));
@@ -21,7 +22,8 @@ async function verify(pub, sig, data) {
     check(await crypto.subtle.verify({name:"ECDSA",hash:"SHA-256"},key,decode(sig),encode(data)),403);
   } catch { throw 403; }
 }
-async function route(req,db) {
+async function route(req,env) {
+  const db=env.DB;
   const {pathname:p,origin,protocol} = new URL(req.url);
   check(protocol==="https:" && (!req.headers.has("Origin") || req.headers.get("Origin")===origin),403);
   const now = Math.floor(Date.now()/1000);
@@ -117,8 +119,29 @@ async function route(req,db) {
   }
   if (get && p==="/api/audit") return list("SELECT at,action,device FROM audit WHERE email=? ORDER BY at DESC,rowid DESC LIMIT 30",email);
   if (get && p==="/api/devices") {
-    const rows=await list("SELECT id,name,last_seen,fix_at,latest FROM phones WHERE email=?",email);
-    return rows.map(({latest,...d})=>({...d,...JSON.parse(latest),live:!!d.fix_at && now-d.fix_at<=90}));
+    const rows=await list(`SELECT p.id,p.name,p.last_seen,p.fix_at,p.latest,m.binding,m.asset,m.capabilities,
+      (SELECT json_group_array(json_object('at',at,'action',action,'status',status,'detail',detail))
+       FROM (SELECT * FROM commands WHERE binding=m.binding AND email=p.email ORDER BY at DESC,rowid DESC LIMIT 5)) history
+      FROM phones p LEFT JOIN managed m ON m.device=p.id AND m.email=p.email WHERE p.email=?`,email);
+    return rows.map(({latest,binding,asset,capabilities:allowed,history,...d})=>({
+      ...d,...JSON.parse(latest),live:!!d.fix_at && now-d.fix_at<=90,
+      management:binding ? {binding,asset,actions:capabilities(env,{capabilities:allowed}),history:JSON.parse(history)} : undefined
+    }));
+  }
+  const command=p.match(/^\/api\/devices\/([0-9a-f]{64})\/commands$/);
+  if (post && command) {
+    const row=await first("SELECT * FROM managed WHERE device=? AND email=?",command[1],email);
+    check(row,404);
+    check(b.binding===row.binding,409);
+    check(capabilities(env,row).includes(b.action),403);
+    if (b.action==="erase") {
+      check(b.confirm==="ERASE "+row.asset);
+      const owner=await first("SELECT factor FROM owner WHERE email=? AND verifier=?",email,await hash(field(b.password)));
+      const step=Math.floor(now/30);
+      check(owner && await otp(owner.factor,step)===b.otp,403);
+      check(await first("UPDATE owner SET step=? WHERE email=? AND step<? RETURNING step",step,email,step),403);
+    }
+    return dispatch(env,first,row,b.action,session);
   }
   const match=p.match(/^\/api\/devices\/([0-9a-f]{64})(\/history)?$/);
   if (match && get && match[2]) {
@@ -126,7 +149,9 @@ async function route(req,db) {
     return (await list("SELECT body FROM fixes WHERE device=? ORDER BY seq DESC LIMIT 50",match[1])).map(r=>JSON.parse(r.body));
   }
   if (match && !match[2] && req.method==="DELETE") {
-    check(await first("DELETE FROM phones WHERE email=? AND id=? RETURNING id",email,match[1]),404);
+    check(await first("SELECT id FROM phones WHERE email=? AND id=?",email,match[1]),404);
+    check(await first(`DELETE FROM phones WHERE email=? AND id=? AND NOT EXISTS
+      (SELECT 1 FROM commands WHERE device=? AND status NOT IN ('confirmed','failed')) RETURNING id`,email,match[1],match[1]),409);
     return {};
   }
   throw 404;
@@ -135,7 +160,7 @@ async function route(req,db) {
 export default {
   async fetch(req,env) {
     const headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"};
-    try { return Response.json(await route(req,env.DB),{headers}); }
+    try { return Response.json(await route(req,env),{headers}); }
     catch (e) {
       const status=Number.isInteger(e)?e:500;
       return Response.json({error:status===401?"Sign in again with a fresh code":"Request failed ("+status+")"},{status,headers});

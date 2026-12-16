@@ -1,5 +1,7 @@
 # AegisOS Phase 1 on Android
 
+For optional managed recovery controls, follow the [Phase 2 runbook](ENTERPRISE_ANDROID.md). Apply the updated schema before upgrading the Worker, even with management disabled.
+
 This pilot uses a GitHub-hosted Android build and a private owner dashboard on Cloudflare Workers Free with D1. The browser simulator and USB pilot use separate accounts and databases.
 
 ## Connect a phone you own
