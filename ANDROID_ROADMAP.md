@@ -53,7 +53,7 @@ Keep the organizational asset record on the server. Treat each new enrolment as 
 
 ### Phase 1 — Connect a real Android phone
 
-**In progress** — [Private browser pilot](PAIR_ANDROID.md) implements pairing, signed reports, offline queuing and the private owner dashboard. The native foreground service, Keystore integration, hosted backend and on-device acceptance remain open.
+**In progress** — The [native Android pilot](CLOUD_ANDROID.md) adds a location foreground service, Keystore signatures, offline queue, GitHub-hosted build and Cloudflare dashboard. The cloud API passed a synthetic pairing and reporting test. Physical mobile-data and outage acceptance remain open. The [private browser pilot](PAIR_ANDROID.md) is a separate local option.
 
 Build a Kotlin app in Android Studio and connect it to a test instance of the existing backend.
 

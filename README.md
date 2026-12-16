@@ -1,6 +1,8 @@
 # AegisOS
 
-**Real Android phone** — [Start the private Phase 1 browser test](PAIR_ANDROID.md). This separate console supports opt-in, foreground location sharing over a USB-forwarded connection or a configured HTTPS origin.
+**Android APK and remote dashboard** — [Pair your phone over mobile data](CLOUD_ANDROID.md). The Phase 1 test build uses GitHub Actions, a visible Android location service and Cloudflare Workers with D1.
+
+**Browser pilot** — [Start the private USB test](PAIR_ANDROID.md) for an alternative that requires an open phone page.
 
 ## Simulator
 
