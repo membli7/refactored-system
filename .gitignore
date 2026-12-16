@@ -12,3 +12,11 @@ __pycache__/
 build/
 local.properties
 *.apk
+node_modules/
+.wrangler/
+cloud/public/
+cloud/wrangler.jsonc
+.dev.vars*
+.env*
+*.jks
+*.keystore

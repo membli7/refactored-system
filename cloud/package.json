@@ -1,0 +1,1 @@
+{"name":"aegisos-cloud","private":true,"type":"module","dependencies":{"qrcode-generator":"1.4.4"},"scripts":{"test":"node --test test.mjs","prepare-ui":"node assets.mjs"}}

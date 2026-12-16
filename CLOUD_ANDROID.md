@@ -1,0 +1,41 @@
+# AegisOS Phase 1 on Android
+
+This pilot uses a GitHub-hosted Android build and a private owner dashboard on Cloudflare Workers Free with D1. The browser simulator and USB pilot use separate accounts and databases.
+
+## Connect a phone you own
+
+1. On the Windows account used for provisioning, open **Show-Cloud-Login.cmd** in private. Copy your owner ID and owner key into a password manager. Add the setup key to a separate authenticator you can reach if the phone goes missing. Close the window afterward. The email-shaped owner ID is an alias. It has no inbox.
+2. Open the deployed HTTPS dashboard. Enter the owner ID, owner key and a fresh six-digit authenticator code. Each code can be used once. Choose **Pair Android**. Codes expire after ten minutes and a new code replaces the previous one.
+3. Transfer only **AegisOS.apk** to the phone by USB. Install it from Files. If Android requires permission to install from this source, turn it back off after installing. Verify the file checksum against the GitHub run. Never send the login file, setup key or QR to someone else.
+4. Open AegisOS on Android 9 or newer. Choose **Scan dashboard QR** and allow camera access. Confirm the exact HTTPS address and owner alias, then tap **Pair**. Pairing leaves location sharing off.
+5. Enable Android Location. Tap **Start sharing**, grant location while using the app and allow notifications. Choose precise location for better accuracy. Check that the sharing notification is visible. You can stop from the notification or the app.
+
+## Test mobile data and recovery
+
+Turn off phone Wi-Fi, keep mobile data on and move to a known location with a clear view of the sky. Confirm a recent capture and accuracy on the dashboard. Compare the timestamps before and after putting the laptop to sleep. Check history when you return. The map link only sends coordinates to OpenStreetMap when opened.
+
+Disable mobile data briefly and wait for a queued fix. After 90 seconds the old fix should read last known. Reconnect, check the phone's last sync, then verify captured timestamps in history. Android may throttle updates. The app requests GPS and network fixes about every 30 seconds, with up to 500 unsent observations stored privately. It does not resume automatically after a reboot, force stop or service termination. Review sharing on the phone after these events. The app cannot survive uninstall or reset.
+
+**Stop sharing** retains pending fixes for the next start. **Forget this account** removes local keys and queued fixes. **Unlink** on the dashboard revokes upload access and deletes the phone and location rows from the active database. The audit retains device IDs and action times. Sessions expire after 12 hours. Use **Sign out other sessions** if a laptop goes missing.
+
+## Build and hosting notes
+
+The GitHub workflow uses a standard Linux hosted runner and an ephemeral debug signing key. Download the APK and SHA256SUMS from the matching run within three days. This is a test build. Another build may require uninstalling and pairing again because the signing key changes. A stable private release key is needed before distribution.
+
+Cloudflare stores locations in D1 with up to 2,880 fixes per phone, plus the latest fix and audit entries. The dashboard shows the last 50. The service can stop responding at free quotas. Mobile carrier charges are separate. The owner verifier is a SHA-256 hash of a randomly generated 256-bit key. The time-based authenticator secret is readable to D1 administrators. Protect Cloudflare access. The Windows DPAPI file in .private is tied to the provisioning user, and anyone running as that user can read both login factors. Keep recovery copies separate. Never commit runtime configuration, credentials or real locations.
+
+### Reproduce on a new account
+
+Use Node 24, Windows PowerShell and authenticated Wrangler. Check the account is Workers Free before creating anything. Create a D1 database named aegisos-phase1. Copy cloud/wrangler.example.jsonc to cloud/wrangler.jsonc and substitute the database UUID. From the project root run the following for a **new** deployment.
+
+~~~powershell
+npm.cmd ci --prefix cloud --ignore-scripts
+npm.cmd run prepare-ui --prefix cloud
+node cloud/test.mjs
+npx.cmd wrangler@4.102.0 d1 execute aegisos-phase1 --remote --file cloud/schema.sql --config cloud/wrangler.jsonc
+npx.cmd wrangler@4.102.0 deploy --config cloud/wrangler.jsonc
+powershell.exe -NoProfile -File cloud/owner.ps1 setup
+npx.cmd wrangler@4.102.0 d1 execute aegisos-phase1 --remote --file .private/provision.sql --config cloud/wrangler.jsonc
+~~~
+
+Remove the temporary .private/provision.sql file after a successful import. Keep owner.dpapi private. Only run the smoke command on your own test deployment before creating a pairing QR. It replaces any outstanding pairing code, sends synthetic fixes and removes its temporary device. The Android client accepts HTTPS origins matching a Worker name and account subdomain on workers.dev.

@@ -52,6 +52,13 @@ function show(d) {
     link.href = "https://www.openstreetmap.org/?mlat="+d.lat+"&mlon="+d.lon+"#map=16/"+d.lat+"/"+d.lon;
     link.rel = "noreferrer";
     link.target = "_blank";
+    const history = add(card,"details","");
+    add(history,"summary","Recent location history");
+    history.ontoggle = action(async () => {
+      if (!history.open || history.children.length>1) return;
+      const fixes = await api("devices/"+d.id+"/history");
+      for (const f of fixes) add(history,"p",date(f.at)+" · "+f.lat.toFixed(6)+", "+f.lon.toFixed(6)+" · ±"+Math.ceil(f.accuracy)+" m");
+    });
   }
   add(card,"button","Unlink","quiet").onclick = action(async () => {
     if (confirm("Revoke this phone and delete its uploaded location history?")) {
@@ -103,7 +110,15 @@ $("logout").onclick = action(async () => { try { await api("logout","POST"); } f
 $("revoke").onclick = action(async () => { await api("revoke","POST"); hideCode(); await refresh(); });
 $("close").onclick = hideCode;
 $("pair").onclick = action(async () => {
-  const {matrix,code,url,expires} = await api("enroll-code","POST");
+  let {matrix,code,url,expires} = await api("enroll-code","POST");
+  if (!matrix && window.qrcode) {
+    const qr = window.qrcode(0,"M");
+    qr.addData(JSON.stringify({url,code}));
+    qr.make();
+    const n = qr.getModuleCount();
+    matrix = Array.from({length:n+8},(_,y)=>Array.from({length:n+8},(_,x)=>
+      x>=4 && y>=4 && x<n+4 && y<n+4 && qr.isDark(y-4,x-4)));
+  }
   hideCode();
   $("qr").hidden = false;
   $("code").textContent = code;
