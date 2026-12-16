@@ -160,7 +160,9 @@ async function route(req,env) {
     check(await verifyAssignment(env,row),412);
     const result=await first(`UPDATE trials SET verified=?
       WHERE binding=? AND candidate=? AND remote=? AND registered=? AND verified IS NULL
+      AND typeof(reset_at)='integer' AND typeof(connected)='integer' AND typeof(provisioning)='integer'
       AND started<=reset_at AND reset_at<=connected AND connected<=provisioning AND provisioning<=unixepoch()
+      AND (scenario<>'delayed' OR connected>reset_at)
       AND length(trim(method))>0 AND length(trim(evidence))>0
       AND CAST(registered AS INTEGER) BETWEEN provisioning*1000 AND (unixepoch()+1)*1000
       AND EXISTS(SELECT 1 FROM managed m WHERE m.binding=trials.binding AND m.email=?

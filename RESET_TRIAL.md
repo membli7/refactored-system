@@ -40,7 +40,7 @@ UPDATE trials SET reset_at=:reset_seconds, method=:reset_method,
 WHERE binding=:old_binding AND verified IS NULL;
 ```
 
-Check that one row changed. On the original dashboard card choose **Verify re-enrolment**. The Worker checks the live EMM inventory, event order, same owner, unused new pairing and registration. A successful transaction rotates the binding, moves existing location history and retires the original phone entry. The dashboard still labels the old fix as last known.
+Check that one row changed. On the original dashboard card choose **Verify re-enrolment**. The Worker checks the live EMM inventory, event order, same owner, unused new pairing and registration. A delayed trial requires a connection time strictly later than the reset time. A successful transaction rotates the binding, moves existing location history and retires the original phone entry. The dashboard still labels the old fix as last known.
 
 If the provider check fails, check credentials and inventory. If the new pairing already uploaded a fix, stop sharing and repeat with a fresh pairing. Update the candidate only after another physical comparison. An abandoned trial cannot reactivate the old key. Preserve the evidence before choosing to unlink and start over.
 
@@ -49,6 +49,8 @@ If the provider check fails, check credentials and inventory. If the new pairing
 After verification choose **Start sharing** on the replacement phone. Confirm permission prompts and the visible notification. Compare the new location against a known position. AegisOS filters callbacks from before sharing began and ignores queued captures dated at or before verification. Capture times are signed app observations and depend on the phone clock. A signed timestamp alone cannot prove a physical reset.
 
 The timeline shows the gap from last pre-reset capture to first accepted new capture, and separately the elapsed time to server receipt. Until a qualifying report arrives the gap remains unknown. A delayed upload may already be stale. Preserve both runs before unlinking.
+
+Choose **Download reset timelines (JSON)** on the phone card to save all displayed runs. Compare `reset_to_connection_seconds`, `capture_gap_seconds`, `receipt_gap_seconds` and `upload_delay_seconds`. Missing intervals remain null. The file includes UTC timestamps, model, build and reset method. Keep those fields free of personal details. The export excludes coordinates, pairing IDs and administrator evidence references. Store it alongside your private observation record. A status of `report_received` confirms receipt only. Check the physical observations separately.
 
 ```sql
 SELECT scenario,model,build,baseline,started,reset_at,method,connected,provisioning,

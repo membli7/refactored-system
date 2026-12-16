@@ -96,6 +96,26 @@ function managedControls(card,d) {
   }
   return busy;
 }
+function trialReport(trials) {
+  const utc = time => time == null ? null : new Date(time*1000).toISOString();
+  const seconds = (end,start) => end == null || start == null ? null : Number((end-start).toFixed(3));
+  // Only export timeline fields. Keep identifiers, location and administrator notes out.
+  return {
+    exported_utc:new Date().toISOString(),
+    trials:trials.map(t=>({
+      scenario:t.scenario, model:t.model, build:t.build, method:t.method,
+      status:t.first_fix!=null ? "report_received" : t.verified!=null ? "awaiting_fix" : "awaiting_verification",
+      baseline_utc:utc(t.baseline), key_revoked_utc:utc(t.started),
+      reset_utc:utc(t.reset_at), connected_utc:utc(t.connected),
+      provisioning_utc:utc(t.provisioning), verified_utc:utc(t.verified),
+      first_fix_utc:utc(t.first_fix), received_utc:utc(t.uploaded),
+      reset_to_connection_seconds:seconds(t.connected,t.reset_at),
+      capture_gap_seconds:seconds(t.first_fix,t.baseline),
+      receipt_gap_seconds:seconds(t.uploaded,t.baseline),
+      upload_delay_seconds:seconds(t.uploaded,t.first_fix)
+    }))
+  };
+}
 function showRecovery(card,d) {
   for (const trial of d.recovery || []) {
     const block = add(card,"details","");
@@ -113,6 +133,7 @@ function showRecovery(card,d) {
     }
     if (trial.first_fix!=null) {
       add(block,"p","Time from last pre-reset capture to receipt · "+(trial.uploaded-trial.baseline).toFixed(1)+" s");
+      add(block,"p","First fix upload delay · "+(trial.uploaded-trial.first_fix).toFixed(1)+" s");
     } else if (trial.verified) {
       add(block,"p","On the verified phone, choose Start sharing and allow location and notifications.");
     } else if (trial.ready && d.management) {
@@ -129,6 +150,15 @@ function showRecovery(card,d) {
     } else {
       add(block,"p","Waiting for administrator approval of the new pairing. Leave sharing off.");
     }
+  }
+  if (d.recovery?.length) {
+    add(card,"button","Download reset timelines (JSON)","quiet").onclick=action(()=>{
+      const report=trialReport(d.recovery);
+      const link=document.createElement("a");
+      link.download="reset-trials-"+report.exported_utc.replace(/[:.]/g,"-")+".json";
+      link.href=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:"application/json"}));
+      try { link.click(); } finally { setTimeout(()=>URL.revokeObjectURL(link.href),30000); }
+    });
   }
 }
 function show(d) {

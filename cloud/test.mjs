@@ -178,7 +178,9 @@ test("Console limits controls to enabled actions and shows pending and final res
   ]});
   assert.equal(card.children[0].children.at(-1).textContent,"Verify re-enrolment");
   assert.match(card.children[1].children[0].textContent,/11.0 s/);
-  assert.match(card.children[1].children.at(-1).textContent,/19.0 s/);
+  assert.match(card.children[1].children.at(-2).textContent,/19.0 s/);
+  assert.match(card.children[1].children.at(-1).textContent,/8.0 s/);
+  assert.match(card.children.at(-1).textContent,/Download reset timelines/);
   for (const status of ["pending","confirmed","failed","uncertain"]) {
     const card=element("section");
     const management={asset:"LAB7",actions:["lock"],history:[{action:"lock",status,detail:"Checked",at:1}]};
@@ -187,6 +189,38 @@ test("Console limits controls to enabled actions and shows pending and final res
     assert.deepEqual(card.children.filter(c=>c.tag==="button").map(c=>c.textContent),busy?[]:["Lock"]);
     assert.ok(card.children.at(-1).textContent.includes(status));
   }
+});
+
+test("Timeline download separates incomplete trials, capture and delivery without private fields",async()=>{
+  let file,download,revoked;
+  function element() {
+    return {children:[],append(child){this.children.push(child);},click(){download=this.download;}};
+  }
+  const context={
+    document:{createElement:element,getElementById:element},
+    sessionStorage:{getItem:()=>null},setInterval:()=>{},setTimeout:fn=>fn(),Blob,
+    URL:{createObjectURL(blob){file=blob;return "blob:test";},revokeObjectURL(url){revoked=url;}}
+  };
+  runInNewContext(readFileSync(new URL("../dashboard/private.js",import.meta.url),"utf8"),context);
+  const card=element();
+  context.showRecovery(card,{recovery:[
+    {scenario:"delayed",baseline:1,verified:100,reset_at:5,connected:95,current_device:"private-id"},
+    {scenario:"connected",baseline:1.125,first_fix:12.25,uploaded:20,gap:11.125,lat:5,lon:6,evidence:"private-note"}
+  ]});
+  await card.children.at(-1).onclick();
+  assert.match(download,/^reset-trials-.*\.json$/);
+  assert.equal(revoked,"blob:test");
+  const raw=await file.text();
+  assert.doesNotMatch(raw,/private|"lat"|"lon"|current_device|evidence/);
+  const [waiting,complete]=JSON.parse(raw).trials;
+  assert.equal(waiting.status,"awaiting_fix");
+  assert.equal(waiting.capture_gap_seconds,null);
+  assert.equal(waiting.receipt_gap_seconds,null);
+  assert.equal(waiting.reset_to_connection_seconds,90);
+  assert.equal(complete.first_fix_utc,"1970-01-01T00:00:12.250Z");
+  assert.equal(complete.capture_gap_seconds,11.125);
+  assert.equal(complete.receipt_gap_seconds,18.875);
+  assert.equal(complete.upload_delay_seconds,7.75);
 });
 
 test("Connected and delayed reset trials rotate keys, preserve history and measure fresh recovery",async t=>{
@@ -273,6 +307,11 @@ test("Connected and delayed reset trials rotate keys, preserve history and measu
     db.prepare("UPDATE trials SET reset_at=? WHERE original=?").run(start-1,old.device);
     await verify(409);
     db.prepare("UPDATE trials SET reset_at=? WHERE original=?").run(start+1,old.device);
+    if (delay) {
+      db.prepare("UPDATE trials SET connected=reset_at WHERE original=?").run(old.device);
+      await verify(409);
+      db.prepare("UPDATE trials SET connected=? WHERE original=?").run(now-1,old.device);
+    }
     now++;
     const {verified}=await verify(200);
     await verify(404);
@@ -288,9 +327,13 @@ test("Connected and delayed reset trials rotate keys, preserve history and measu
     await fix(phone,1,verified+1,503);
     await fix(phone,1,verified-1);
     assert.equal((await list())[0].recovery[0].gap,null);
-    now+=9;
+    now+=delay ? 180 : 9;
     await fix(phone,2,verified+2);
     await fix(phone,2,verified+2);
+    const [received]=await list();
+    assert.equal(received.live,!delay);
+    assert.equal(received.recovery[0].uploaded,now);
+    assert.equal(received.recovery[0].first_fix,verified+2);
     await fix(phone,3,now);
     const [recovered]=await list();
     assert.equal(recovered.live,true);
