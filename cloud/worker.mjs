@@ -30,6 +30,22 @@ async function verify(pub, sig, data) {
     }
   } catch { throw 403; }
 }
+async function reserveOtpAttempt(first, email) {
+  // Reserve before checking the code. A single D1 write serializes concurrent
+  // attempts across isolates. Denied requests never extend the lockout.
+  const budget = await first(`INSERT INTO otp_budget(email,attempts,expires)
+    VALUES(?,1,unixepoch()+?)
+    ON CONFLICT(email) DO UPDATE SET
+      attempts=CASE WHEN expires<=unixepoch() THEN 1 ELSE attempts+1 END,
+      expires=CASE WHEN expires<=unixepoch() THEN excluded.expires ELSE expires END
+    WHERE expires<=unixepoch() OR attempts<?
+    RETURNING attempts`,email,OTP_WINDOW,OTP_LIMIT);
+  if (!budget) {
+    const row = await first("SELECT expires-unixepoch() AS remaining FROM otp_budget WHERE email=?",email);
+    throw new OtpLimited(Math.max(1,row?.remaining ?? 1));
+  }
+}
+
 async function route(req,env) {
   const db=env.DB;
   const {pathname:p,origin,protocol} = new URL(req.url);
@@ -61,19 +77,7 @@ async function route(req,env) {
     const email = field(b.email,150).trim().toLowerCase();
     const owner = await first("SELECT * FROM owner WHERE email=? AND verifier=?",email,await hash(field(b.password)));
     check(owner,401);
-    // Reserve before checking the code. A single D1 write serializes concurrent
-    // attempts across isolates. Denied requests never extend the lockout.
-    const budget = await first(`INSERT INTO otp_budget(email,attempts,expires)
-      VALUES(?,1,unixepoch()+?)
-      ON CONFLICT(email) DO UPDATE SET
-        attempts=CASE WHEN expires<=unixepoch() THEN 1 ELSE attempts+1 END,
-        expires=CASE WHEN expires<=unixepoch() THEN excluded.expires ELSE expires END
-      WHERE expires<=unixepoch() OR attempts<?
-      RETURNING attempts`,email,OTP_WINDOW,OTP_LIMIT);
-    if (!budget) {
-      const row = await first("SELECT expires-unixepoch() AS remaining FROM otp_budget WHERE email=?",email);
-      throw new OtpLimited(Math.max(1,row?.remaining ?? 1));
-    }
+    await reserveOtpAttempt(first,email);
     let step = Math.floor(now/30);
     if (await otp(owner.factor,step)!==b.otp) step--;
     check(await otp(owner.factor,step)===b.otp,401);
@@ -204,8 +208,10 @@ async function route(req,env) {
     if (b.action==="erase") {
       check(b.confirm==="ERASE "+row.asset);
       const owner=await first("SELECT factor FROM owner WHERE email=? AND verifier=?",email,await hash(field(b.password)));
+      check(owner,403);
+      await reserveOtpAttempt(first,email);
       const step=Math.floor(now/30);
-      check(owner && await otp(owner.factor,step)===b.otp,403);
+      check(await otp(owner.factor,step)===b.otp,403);
       check(await first("UPDATE owner SET step=? WHERE email=? AND step<? RETURNING step",step,email,step),403);
     }
     return dispatch(env,first,row,b.action,session);

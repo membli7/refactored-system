@@ -6,13 +6,16 @@ For a dedicated company-owned phone undergoing a supervised factory reset, use t
 
 This pilot uses a GitHub-hosted Android build and a private owner dashboard on Cloudflare Workers Free with D1. The browser simulator and USB pilot use separate accounts and databases.
 
-## Owner sign-in limits
+## Owner sign-in and remote erase limits
 
 Apply the updated `cloud/schema.sql` to D1 before deploying the Worker. It adds the
 `otp_budget` table. Login fails closed if this table is missing.
 
 After the owner key is verified, each account has five authenticator attempts
-in 15 minutes from the first attempt. Successful sign-in clears the counter.
+in 15 minutes from the first attempt, shared across sign-in and remote erase
+confirmation for all devices. Successful sign-in clears the counter. Erase
+confirmation consumes an attempt even when successful. A blocked erase
+request cannot reach the management provider.
 Incorrect or reused codes count. HTTP 429 includes the remaining wait in seconds
 in `Retry-After`. Retrying during the wait does not extend it. Use a fresh code
 after the wait. If unexpected lockouts recur, investigate possible owner key exposure.

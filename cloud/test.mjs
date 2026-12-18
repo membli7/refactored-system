@@ -203,6 +203,28 @@ test("Managed recovery requires verified assignment, preserves pending outcomes 
   const proof={password,confirm:"ERASE LAB7",otp:await otp(factor,Math.floor(Date.now()/30000))};
   await send("erase",400,{...proof,confirm:"ERASE"});
   await send("erase",403,{...proof,password:"wrong"});
+  const readBudget=()=>db.prepare("SELECT attempts,expires FROM otp_budget WHERE email=?").get(owner);
+  assert.equal(readBudget(),undefined);
+  const before=globalThis.fetch.mock.callCount();
+  // Both routes share one allowance. Invalid keys above must not consume it.
+  const invalid={...proof,otp:"invalid"};
+  await api("/api/login",{email:owner,...invalid},401);
+  await Promise.all(Array.from({length:4},()=>send("erase",403,invalid)));
+  const exhausted=readBudget();
+  assert.equal(exhausted.attempts,5);
+  const blocked=await worker.fetch(new Request("https://test.example"+path+"/commands",{
+    method:"POST",headers:{Authorization:"Bearer "+owner},
+    body:JSON.stringify({action:"erase",binding,...proof})
+  }),env);
+  assert.equal(blocked.status,429);
+  const delay=Number(blocked.headers.get("Retry-After"));
+  assert.ok(delay>0 && delay<=900);
+  await api("/api/login",{email:owner,...proof},429);
+  assert.deepEqual(readBudget(),exhausted);
+  assert.equal(globalThis.fetch.mock.callCount(),before);
+  assert.equal(db.prepare("SELECT step FROM owner WHERE email=?").get(owner).step,-1);
+  db.prepare("UPDATE otp_budget SET expires=unixepoch() WHERE email=?").run(owner);
+  proof.otp=await otp(factor,Math.floor(Date.now()/30000));
   const review=await send("erase",200,proof);
   assert.equal(review.status,"review");
   resolve.run("failed",review.id);
