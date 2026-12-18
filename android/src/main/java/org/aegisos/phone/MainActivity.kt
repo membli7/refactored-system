@@ -60,7 +60,9 @@ class MainActivity : Activity() {
         label("Pairing ID\n" + prefs.getString("device", ""), 14f)
         label("After a managed reset, have your administrator verify this ID before you start sharing.", 14f)
         label("While sharing, send location, accuracy, time, battery and connection type to this owner. Offline fixes upload when connected. Mobile data may apply.")
-        button("Start sharing") {
+        if (prefs.getString("url", "") != BuildConfig.WORKER_ORIGIN) {
+            label("Sharing blocked. Forget this pairing and pair again at " + BuildConfig.WORKER_ORIGIN)
+        } else button("Start sharing") {
             val permissions = mutableListOf(ACCESS_COARSE_LOCATION, ACCESS_FINE_LOCATION)
             if (Build.VERSION.SDK_INT >= 33) permissions.add(POST_NOTIFICATIONS)
             if (allowed()) start() else requestPermissions(permissions.toTypedArray(), 1)
@@ -103,6 +105,10 @@ class MainActivity : Activity() {
         task {
             val qr = JSONObject(scan)
             val url = qr.getString("url")
+            if (url != BuildConfig.WORKER_ORIGIN) {
+                runOnUiThread { message("Wrong dashboard. Use " + BuildConfig.WORKER_ORIGIN) }
+                return@task
+            }
             val code = qr.getString("code")
             val owner = post(url, "/preview", JSONObject().put("code", code).toString()).getString("owner")
             runOnUiThread {

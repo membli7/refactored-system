@@ -2,11 +2,18 @@ plugins {
     id 'com.android.application' version '8.7.3'
     id 'org.jetbrains.kotlin.android' version '2.0.21'
 }
+// The trusted deployment must be selected independently of a scanned QR.
+def trustedOrigin = providers.environmentVariable('AEGIS_WORKER_ORIGIN').getOrElse('')
+if (!(trustedOrigin ==~ /https:\/\/[a-z0-9-]+[.][a-z0-9-]+[.]workers[.]dev/)) {
+    throw new GradleException('Set AEGIS_WORKER_ORIGIN to the exact HTTPS Worker origin without a trailing slash')
+}
 android {
+    buildFeatures { buildConfig = true }
     namespace 'org.aegisos.phone'
     compileSdk 35
     defaultConfig {
         applicationId 'org.aegisos.phone'
+        buildConfigField 'String', 'WORKER_ORIGIN', '"' + trustedOrigin + '"'
         minSdk 28
         targetSdk 35
         versionCode = Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER') ?: '1')

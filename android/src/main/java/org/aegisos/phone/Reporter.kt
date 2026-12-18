@@ -28,7 +28,8 @@ class Reporter : Service(), LocationListener {
         id = prefs.getString("device", "")!!
         val notifications = getSystemService(NotificationManager::class.java)
         notifications.createNotificationChannel(NotificationChannel("tracking","Location sharing",NotificationManager.IMPORTANCE_DEFAULT))
-        if (id.isEmpty() || !notifications.areNotificationsEnabled() ||
+        if (id.isEmpty() || prefs.getString("url", "") != BuildConfig.WORKER_ORIGIN ||
+            !notifications.areNotificationsEnabled() ||
             notifications.getNotificationChannel("tracking").importance == NotificationManager.IMPORTANCE_NONE) {
             stopSelf()
             return

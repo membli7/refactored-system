@@ -33,6 +33,20 @@ Disable mobile data briefly and wait for a queued fix. After 90 seconds the old 
 
 **Stop sharing** retains pending fixes for the next start. **Forget this account** removes local keys and queued fixes. **Unlink** on the dashboard revokes upload access and deletes the phone and location rows from the active database. The audit retains device IDs and action times. Sessions expire after 12 hours. Use **Sign out other sessions** if a laptop goes missing.
 
+## Trusted dashboard for Android builds
+
+Before building, verify the exact HTTPS Worker origin against your Cloudflare deployment.
+Set the GitHub Actions repository variable `AEGIS_WORKER_ORIGIN` under Settings → Secrets
+and variables → Actions → Variables, or export the same environment variable for local Gradle.
+Use the format `https://worker.account.workers.dev` without a path or trailing slash.
+The origin is public in the APK. Never use a value copied from a pairing QR.
+A missing or malformed value stops the build.
+
+Run the AegisOS Android workflow manually on `workload-start` and install the updated APK.
+Older APKs retain the previous behavior. A saved pairing for another origin cannot upload
+or start sharing. Unlink it in the legitimate dashboard and forget it on the phone before
+pairing again. Forgetting deletes queued fixes. Changing deployments requires a new build.
+
 ## Build and hosting notes
 
 The GitHub workflow uses a standard Linux hosted runner and an ephemeral debug signing key. Download the APK and SHA256SUMS from the matching run within three days. This is a test build. Another build may require uninstalling and pairing again because the signing key changes. A stable private release key is needed before distribution.
@@ -53,4 +67,4 @@ powershell.exe -NoProfile -File cloud/owner.ps1 setup
 npx.cmd wrangler@4.102.0 d1 execute aegisos-phase1 --remote --file .private/provision.sql --config cloud/wrangler.jsonc
 ~~~
 
-Remove the temporary .private/provision.sql file after a successful import. Keep owner.dpapi private. Only run the smoke command on your own test deployment before creating a pairing QR. It replaces any outstanding pairing code, sends synthetic fixes and removes its temporary device. The Android client accepts HTTPS origins matching a Worker name and account subdomain on workers.dev.
+Remove the temporary .private/provision.sql file after a successful import. Keep owner.dpapi private. Only run the smoke command on your own test deployment before creating a pairing QR. It replaces any outstanding pairing code, sends synthetic fixes and removes its temporary device. The Android client accepts only the exact origin configured at build time.

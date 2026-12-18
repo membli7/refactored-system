@@ -3,10 +3,8 @@ package org.aegisos.phone
 import android.content.Context
 import android.security.keystore.*
 import android.util.Base64
-import java.net.URL
 import java.security.*
 import java.security.spec.ECGenParameterSpec
-import javax.net.ssl.HttpsURLConnection
 import org.json.JSONObject
 
 const val alias = "aegis-location"
@@ -45,10 +43,8 @@ fun signature(message: ByteArray): String {
 
 class Rejected(val status: Int): Exception("Request rejected ($status)")
 fun post(origin: String, path: String, body: String): JSONObject {
-    require(Regex("https://[a-z0-9-]+[.][a-z0-9-]+[.]workers[.]dev").matches(origin))
-    val connection = URL(origin+path).openConnection() as HttpsURLConnection
+    val connection = WorkerEndpoint.open(BuildConfig.WORKER_ORIGIN, origin, path)
     try {
-        connection.instanceFollowRedirects = false
         connection.requestMethod = "POST"
         connection.connectTimeout = 12000
         connection.readTimeout = 12000

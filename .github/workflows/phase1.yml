@@ -24,7 +24,12 @@ jobs:
           cache-disabled: true
       - name: Build test APK
         working-directory: android
-        run: gradle --no-daemon assembleDebug
+        env:
+          AEGIS_WORKER_ORIGIN: ${{ vars.AEGIS_WORKER_ORIGIN }}
+        run: |
+          javac -d "$RUNNER_TEMP" src/main/java/org/aegisos/phone/WorkerEndpoint.java ../tests/WorkerEndpointTest.java
+          java -cp "$RUNNER_TEMP" org.aegisos.phone.WorkerEndpointTest
+          gradle --no-daemon assembleDebug
       - name: Verify signature and checksum
         run: |
           cp android/build/outputs/apk/debug/*-debug.apk AegisOS.apk
