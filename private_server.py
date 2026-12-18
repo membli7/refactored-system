@@ -1,5 +1,7 @@
 """Private AegisOS instance. Loopback dashboard and separate phone origin."""
 import argparse
+from collections import deque
+import hmac
 import base64
 import getpass
 from urllib.parse import urlsplit
@@ -8,7 +10,6 @@ import secrets
 import sqlite3
 import threading
 import time
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pyotp
@@ -18,7 +19,7 @@ from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from server import Handler, SCHEMA, DEMO, digest, field, number, password, require, token
+from server import BoundedServer, Handler, SCHEMA, DEMO, digest, field, number, password, require, token
 
 ROOT = Path(__file__).parent
 DATA = ROOT / ".private"
@@ -30,6 +31,8 @@ def connect(path):
     db.executescript(SCHEMA + """
     CREATE TABLE IF NOT EXISTS factors(owner INTEGER PRIMARY KEY REFERENCES owners,
         secret TEXT, last_step INTEGER DEFAULT -1);
+    CREATE TABLE IF NOT EXISTS otp_budget(owner INTEGER PRIMARY KEY REFERENCES owners,
+        attempts INTEGER NOT NULL, expires REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS phones(device TEXT PRIMARY KEY REFERENCES devices ON DELETE CASCADE,
         pub BLOB UNIQUE, seq INTEGER DEFAULT 0, last_hash TEXT);
     CREATE TABLE IF NOT EXISTS audit(owner INTEGER, at REAL, action TEXT, device TEXT);
@@ -132,22 +135,56 @@ class PhoneAPI(PrivateHandler):
 class Console(PrivateHandler):
     page = "private"
 
+    def dispatch(self, path, body, raw):
+        if self.command != "POST" or path != "/api/login":
+            return super().dispatch(path, body, raw)
+        email = field(body, "email").lower()
+        field(body, "password")
+        server = self.server
+        require(server.hash_slots.acquire(blocking=False), 429, "Login busy")
+        try:
+            with server.lock:
+                now = time.monotonic()
+                attempts = server.login_attempts
+                while attempts and attempts[0] <= now - 60:
+                    attempts.popleft()
+                require(len(attempts) < 30, 429, "Try later")
+                attempts.append(now)
+                user = self.one("SELECT * FROM owners WHERE email=?", email)
+            digest_bytes = password(body["password"], user["salt"] if user else bytes(16))
+            require(user and hmac.compare_digest(digest_bytes, user["digest"]), 401, "Invalid credentials")
+            with server.lock:
+                return self.verify_factor(user, field(body, "otp"))
+        finally:
+            server.hash_slots.release()
+
+    def verify_factor(self, user, code):
+        uid = user["id"]
+        now = time.time()
+        # Commit the reservation separately so rejected codes cannot roll it back.
+        with self.db:
+            attempt = self.db.execute("""INSERT INTO otp_budget VALUES(?,1,?)
+                ON CONFLICT(owner) DO UPDATE SET
+                attempts=CASE WHEN expires<=? THEN 1 ELSE attempts+1 END,
+                expires=CASE WHEN expires<=? THEN excluded.expires ELSE expires END
+                WHERE expires<=? OR attempts<5""", (uid, now+900, now, now, now))
+            require(attempt.rowcount == 1, 429, "Try later")
+        with self.db:
+            row = self.one("SELECT * FROM factors WHERE owner=?", uid)
+            require(row, 401, "Invalid credentials")
+            factor = pyotp.TOTP(row["secret"])
+            current = int(now // factor.interval)
+            step = next((s for s in (current, current - 1)
+                         if s > row["last_step"] and factor.verify(code, for_time=s * factor.interval)), None)
+            require(step is not None, 401, "Invalid or already used authenticator code")
+            self.db.execute("UPDATE factors SET last_step=? WHERE owner=?", (step, uid))
+            self.db.execute("DELETE FROM otp_budget WHERE owner=?", (uid,))
+            return self.issue_session(user)
+
     def route(self, path, b, raw):
         run = self.db.execute
         now = time.time()
         post = self.command == "POST"
-        if post and path == "/api/login":
-            result = super().route(path, b, raw)
-            user = self.one("SELECT * FROM owners JOIN factors ON owners.id=factors.owner WHERE email=?", result["email"])
-            require(user, 401, "Invalid credentials")
-            otp = field(b, "otp")
-            factor = pyotp.TOTP(user["secret"])
-            current = int(now // factor.interval)
-            step = next((s for s in (current, current - 1)
-                         if s > user["last_step"] and factor.verify(otp, for_time=s * factor.interval)), None)
-            require(step is not None, 401, "Invalid or already used authenticator code")
-            run("UPDATE factors SET last_step=? WHERE owner=?", (step, user["id"]))
-            return result
         auth = self.headers.get("Authorization", "")
         session = digest(auth.removeprefix("Bearer "))
         user = self.one("SELECT owners.* FROM owners JOIN sessions ON owners.id=sessions.owner WHERE token=? AND expires>?", session, now)
@@ -180,21 +217,16 @@ class Console(PrivateHandler):
         require(False, 404)
 
 
-class Listener(ThreadingHTTPServer):
-    def get_request(self):
-        conn, addr = super().get_request()
-        conn.settimeout(10)
-        return conn, addr
-
-
 def serve(db, phone_url=None, ports=(8765, 8766)):
     if phone_url:
         parts = urlsplit(phone_url)
         if (parts.scheme != "https" or not parts.hostname or parts.username is not None
                 or phone_url != "https://"+parts.netloc):
             raise ValueError("Use an HTTPS origin without a path")
-    ui = Listener(("127.0.0.1", ports[0]), Console)
-    phone = Listener(("127.0.0.1", ports[1]), PhoneAPI)
+    ui = BoundedServer(("127.0.0.1", ports[0]), Console)
+    phone = BoundedServer(("127.0.0.1", ports[1]), PhoneAPI)
+    ui.login_attempts = deque()
+    ui.hash_slots = threading.BoundedSemaphore(2)
     ui.origin = f"http://127.0.0.1:{ui.server_port}"
     ui.db = phone.db = db
     ui.lock = phone.lock = threading.Lock()

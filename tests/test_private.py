@@ -1,4 +1,6 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 import json
 from pathlib import Path
 import shutil
@@ -102,6 +104,47 @@ class PrivateTest(unittest.TestCase):
         fixes = self.call("/api/devices/"+phone["id"]+"/history", session=self.owner)
         self.assertEqual(len(fixes), 2)
         self.assertGreater(fixes[0]["at"] - fixes[1]["at"], 190)
+
+    def test_private_limits(self):
+        self.call("/api/login", dict(self.login, password="wrong"), status=401)
+        self.assertIsNone(self.db.execute("SELECT * FROM otp_budget").fetchone())
+        for _ in range(5):
+            self.call("/api/login", dict(self.login, otp="invalid"), status=401)
+        row = self.db.execute("SELECT attempts,expires FROM otp_budget").fetchone()
+        self.assertEqual(row["attempts"], 5)
+        with self.db:
+            self.db.execute("UPDATE factors SET last_step=-1")
+        self.call("/api/login", self.login, status=429)
+        self.assertEqual(row["expires"], self.db.execute("SELECT expires FROM otp_budget").fetchone()[0])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM sessions").fetchone()[0], 1)
+        with self.db:
+            self.db.execute("UPDATE otp_budget SET expires=0")
+        self.assertIn("token", self.call("/api/login", self.login))
+        self.assertIsNone(self.db.execute("SELECT * FROM otp_budget").fetchone())
+        self.ui.login_attempts.extend([time.monotonic()] * 30)
+        with patch("private_server.password") as kdf:
+            self.call("/api/login", self.login, status=429)
+            kdf.assert_not_called()
+
+    def test_private_hashing_does_not_lock_database(self):
+        started = threading.Barrier(3, timeout=3)
+        release = threading.Event()
+
+        def slow(*args):
+            started.wait()
+            self.assertTrue(release.wait(4))
+            return bytes(32)
+
+        with patch("private_server.password", slow), ThreadPoolExecutor(2) as pool:
+            tasks = [pool.submit(self.call, "/api/login", self.login, status=401) for _ in range(2)]
+            try:
+                started.wait()
+                self.call("/api/login", self.login, status=429)
+                self.call("/api/me", session=self.owner)
+            finally:
+                release.set()
+            for task in tasks:
+                task.result()
 
     def test_boundaries(self):
         self.assertIn(b"private.js", self.call("/"))

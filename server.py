@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import secrets
+import socket
 import sqlite3
 import threading
 import time
@@ -90,6 +91,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Frame-Options", "DENY")
+        if hasattr(self.server, "sim_origin"):
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy",
+                "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; "
+                "script-src 'self' 'sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo='; "
+                "style-src 'self' https://unpkg.com/leaflet@1.9.4/dist/leaflet.css; "
+                "img-src 'self' data: https://tile.openstreetmap.org; connect-src 'self'")
         self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
         self.end_headers()
         self.wfile.write(data)
@@ -111,6 +119,9 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
             require(0 <= size <= 65536, 413, "Body too large")
             raw = self.rfile.read(size)
+            if len(raw) != size:
+                self.close_connection = True
+                return
             body = json.loads(raw or b"{}")
             require(isinstance(body, dict))
             self.db = self.server.db
@@ -118,8 +129,7 @@ class Handler(BaseHTTPRequestHandler):
                     and path in ("/api/register", "/api/login")):
                 result = self.sim_auth(path, body)
             else:
-                with self.server.lock, self.db:
-                    result = self.route(path, body, raw)
+                result = self.dispatch(path, body, raw)
             self.respond(200, result)
         except Problem as exc:
             self.respond(exc.args[0], {"error": exc.args[1]})
@@ -127,6 +137,10 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(400, {"error": "Malformed input"})
 
     do_GET = do_DELETE = do_POST = handle_request
+
+    def dispatch(self, path, body, raw):
+        with self.server.lock, self.db:
+            return self.route(path, body, raw)
 
     def one(self, sql, *args):
         return self.db.execute(sql, args).fetchone()
@@ -183,14 +197,6 @@ class Handler(BaseHTTPRequestHandler):
         run = self.db.execute
         now = time.time()
         post = self.command == "POST"
-        # The private server completes its second factor inside this same transaction.
-        if post and path == "/api/login":
-            email = field(b, "email").lower()
-            field(b, "password")
-            user = self.one("SELECT * FROM owners WHERE email=?", email)
-            check = password(b["password"], user["salt"] if user else bytes(16))
-            require(user and hmac.compare_digest(check, user["digest"]), 401, "Invalid credentials")
-            return self.issue_session(user)
         if post and path.startswith("/api/device/"):
             return self.device(path.split("/api/device/")[1], b, raw, now)
 
@@ -272,7 +278,7 @@ class Handler(BaseHTTPRequestHandler):
                 status = "failed" if b.get("failed") else "acked"
                 detail = field(b, "detail")
                 run("UPDATE commands SET status=?,result=?,acked_at=? WHERE id=?", (status, detail, now, cid))
-                self.event(device, "COMMAND_ACK", cmd["type"]+" · "+detail)
+                self.event(device, "COMMAND_ACK", cmd["type"]+" Â· "+detail)
             return {}
         if action == "events":
             lat = number(b, "lat", -90, 90) if "lat" in b else None
@@ -290,7 +296,7 @@ class Handler(BaseHTTPRequestHandler):
                 return {}
             device, source = target["id"], "ble_relay"
             rssi = number(b, "rssi", -150, 0)
-            self.event(device, "BLE_RELAY", f"Nearby phone · {rssi} dBm", lat, lon)
+            self.event(device, "BLE_RELAY", f"Nearby phone Â· {rssi} dBm", lat, lon)
         else:
             source = "gps"
             state = field(b, "state")
@@ -301,10 +307,53 @@ class Handler(BaseHTTPRequestHandler):
                 (now, number(b, "battery", 0, 100), field(b, "network"), state, count,
                  bool(b.get("stolen", state == "stolen")), bool(b.get("alarm")), device))
             if b.get("event"):
-                self.event(device, field(b, "event"), "GPS fix · "+state, lat, lon)
+                self.event(device, field(b, "event"), "GPS fix Â· "+state, lat, lon)
         run("INSERT INTO locations VALUES(NULL,?,?,?,?,?,?,?)", (device, now, lat, lon, acc, source, rssi))
         run("UPDATE devices SET lat=?,lon=?,accuracy=?,source=?,fix_at=? WHERE id=?", (lat, lon, acc, source, now, device))
         return {} if rssi is not None else dict(state=state, wipe_count=count)
+
+
+class BoundedServer(ThreadingHTTPServer):
+    # Limit admission before spawning a thread. The absolute deadline also
+    # covers a client that sends individual bytes before each idle timeout.
+    deadline = 15
+
+    def __init__(self, address, handler):
+        self.slots = threading.BoundedSemaphore(32)
+        super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            request.settimeout(5)
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def finish_request(self, request, client_address):
+        try:
+            super().finish_request(request, client_address)
+        except ConnectionError:
+            # The deadline or the peer can end a blocked read or write.
+            pass
+
+    def process_request_thread(self, request, client_address):
+        def expire():
+            try:
+                request.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = threading.Timer(self.deadline, expire)
+        try:
+            timer.start()
+            super().process_request_thread(request, client_address)
+        finally:
+            timer.cancel()
+            self.slots.release()
 
 
 MAX_OWNERS = 64
@@ -319,7 +368,7 @@ def make_server(host="127.0.0.1", port=8000, database="aegis.db"):
             sidecar = Path(str(database) + suffix)
             if sidecar.exists() or sidecar.is_symlink():
                 protect(sidecar)
-    http = ThreadingHTTPServer((host, port), Handler)
+    http = BoundedServer((host, port), Handler)
     http.sim_origin = f"http://{host}" + (f":{http.server_port}" if http.server_port != 80 else "")
     http.auth_limits = {"/api/register": (deque(), 5), "/api/login": (deque(), 30)}
     http.hash_slots = threading.BoundedSemaphore(2)

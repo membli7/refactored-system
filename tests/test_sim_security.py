@@ -1,8 +1,11 @@
 """Regression tests for the synthetic lab only. No external services."""
 import os
+import re
+import socket
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
@@ -80,6 +83,54 @@ class SimulatorSecurity(unittest.TestCase):
                 release.set()
             for job in jobs:
                 self.assertIn("token", job.result())
+
+    def test_deadline_and_admission(self):
+        self.http.deadline = 0.5
+        self.http.slots = threading.BoundedSemaphore(1)
+        with socket.create_connection(self.http.server_address, timeout=2) as conn:
+            conn.sendall(("POST /api/login HTTP/1.1\r\nHost: " + self.base[7:] +
+                          "\r\nContent-Length: 100\r\nExpect: 100-continue\r\n\r\n{").encode())
+            # Wait until the first worker owns the only slot.
+            for _ in range(100):
+                if not self.http.slots.acquire(blocking=False):
+                    break
+                self.http.slots.release()
+                time.sleep(0.002)
+            else:
+                self.fail("Request was never admitted")
+            with socket.create_connection(self.http.server_address, timeout=2) as extra:
+                self.assertEqual(extra.recv(1), b"")
+            self.assertEqual(conn.recv(1), b"")
+        self.assertTrue(self.http.slots.acquire(timeout=2))
+        self.http.slots.release()
+        with agent.urlopen(self.base + "/") as result:
+            self.assertEqual(result.status, 200)
+
+    def test_dashboard_integrity(self):
+        with agent.urlopen(self.base + "/") as result:
+            page = result.read().decode()
+            policy = result.headers["Content-Security-Policy"]
+        self.assertIn("default-src 'none'", policy)
+        scripts = next(rule for rule in policy.split(";") if "script-src" in rule)
+        self.assertNotIn("unpkg", scripts)
+        self.assertNotIn("unsafe-inline", scripts)
+        for ext, key in (("js", "20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="),
+                         ("css", "p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=")):
+            tag = next(line for line in page.splitlines() if "leaflet."+ext in line)
+            self.assertIn('integrity="sha256-'+key+'"', tag)
+            self.assertIn('crossorigin="anonymous"', tag)
+            if ext == "js":
+                self.assertIn("'sha256-"+key+"'", scripts)
+
+    def test_android_build_inputs(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/phase1.yml").read_text()
+        actions = re.findall(r"uses:\s*(\S+)", workflow)
+        self.assertTrue(actions)
+        for action in actions:
+            self.assertRegex(action, r"@[0-9a-f]{40}$")
+        self.assertRegex(workflow, r"[0-9a-f]{64}  gradle.zip")
+        self.assertLess(workflow.index("sha256sum --check"), workflow.index("unzip"))
+        self.assertLess(workflow.index("unzip"), workflow.index("assembleDebug"))
 
     def test_local_transport(self):
         self.assertEqual(self.http.server_address[0], "127.0.0.1")
