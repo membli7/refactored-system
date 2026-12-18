@@ -10,6 +10,12 @@ A Python phone recovery lab. Simulate two phones in Nairobi, erase the demo phon
 
 See the [Android hardware roadmap](ANDROID_ROADMAP.md) for the proposed transition from simulation to a managed test phone.
 
+## Simulator security
+
+The lab allows five registration attempts and 30 login attempts per rolling minute across the local server. At most two password hashes run at once, outside the database lock. There is a persistent cap of 64 owners including the demo account. A busy or full lab returns HTTP 429. Use a fresh demo directory for a separate lab.
+
+Use a directory you control on a filesystem supporting native permissions. On startup the lab restricts the database and known phone state files to their owner (Unix 0600 files and 0700 partition directories, or Windows owner-only ACLs). Use a dedicated data directory for each simulated phone. If an older lab was accessible to others, use fresh synthetic accounts and device identities.
+
 ## Run
 
 Use Python 3.11+ with SQLite and Bash (Git Bash on Windows works). No pip install or build step is required.
@@ -18,7 +24,7 @@ Use Python 3.11+ with SQLite and Bash (Git Bash on Windows works). No pip instal
 ./run_demo.sh
 ```
 
-Open [the console](http://127.0.0.1:8000/) and select **Use demo account** or sign in with **demo@aegis.os** / **demo1234**. The server listens on all interfaces at `0.0.0.0:$PORT` with port 8000 by default. Use only a trusted, isolated network. Anyone who knows the demo credentials can control both simulators. Use disposable credentials and synthetic data only.
+Open [the console](http://127.0.0.1:8000/) and select **Use demo account** or sign in with **demo@aegis.os** / **demo1234**. The simulator accepts only http://127.0.0.1 on the configured port (default 8000). Do not forward the port or expose it through a proxy. Agents reject remote servers and redirects. Anyone who knows the demo credentials can control both simulators. Use disposable credentials and synthetic data only.
 
 The launcher starts the server and two agents, then stops them on Ctrl+C. It keeps the database and device directories across restarts. Use `PORT=8080 ./run_demo.sh` before first enrolment to choose another port. A saved configuration pins each phone to its server URL. Keep the SQLite file (`AEGIS_DB`, default `aegis.db`) and phone directories together. For an independent clean demo, use a fresh copy of the source files in a separate directory.
 
@@ -107,7 +113,7 @@ The suite starts an in-process HTTP server on an ephemeral loopback port with in
 - iOS offers [Managed Lost Mode on supervised devices](https://support.apple.com/guide/business/locate-lock-and-erase-devices-axmc3c3e0b1e/web) and [Activation Lock](https://support.apple.com/guide/deployment/activation-lock-depf4ab94ef1/web). There is no third-party firmware agent here. Activation Lock does not provide a third-party post-wipe GPS feed.
 - Real hardware-backed designs would generate non-exportable private keys inside supported hardware such as [Android StrongBox](https://developer.android.com/privacy-and-security/keystore) or Apple Secure Enclave and verify platform attestation where available. This lab stores readable simulated keys and server secrets, and trusts the supplied fingerprint.
 - The helper uses a known hardware ID and a shared file. The server trusts the signed helper report without independently proving proximity. There is no real BLE, anonymous crowdsourcing or end-to-end encrypted finding network. The offline command pauses telemetry while leaving command polling available. A genuine network failure prevents polling too. Timestamps reflect server receipt. Lost poll responses can leave commands marked sent, and retries can duplicate reports.
-- The console loads Leaflet from unpkg and requests OpenStreetMap tiles for the simulated region. It falls back to a local canvas grid when unavailable. The bearer token lives in localStorage. The HTTP demo lacks transport confidentiality and server authentication. Never enter real credentials or personal locations.
+- The console loads Leaflet from unpkg and requests OpenStreetMap tiles for the simulated region. It falls back to a local canvas grid when unavailable. The dashboard keeps its bearer token in memory. Reloading requires sign-in. HTTP is restricted to loopback and is unencrypted. Never enter real credentials or personal locations.
 - Production work would require TLS, KMS/HSM-held server keys, attestation, MFA, rate limits, push delivery instead of polling, reliable acknowledgements, retention limits, audited owner transfer, visible consent and independent penetration testing. Keep recovery transparent to legitimate users. Never use the lab to track another person.
 #   r e f a c t o r e d - s y s t e m  
  

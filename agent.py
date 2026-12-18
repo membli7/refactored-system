@@ -10,10 +10,27 @@ import shutil
 import time
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
+
+from sim_storage import atomic_write, private_dir, private_file, protect
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+urlopen = build_opener(ProxyHandler({}), NoRedirect()).open
 
 
 def request(server, path, body=None, token=None, identity=None, method=None, stamp=None):
+    target = urlsplit(server)
+    if (target.scheme != "http" or target.hostname != "127.0.0.1"
+            or target.netloc != "127.0.0.1" + (f":{target.port}" if target.port else "")
+            or target.path not in ("", "/") or target.query or target.fragment
+            or not path.startswith("/api/")):
+        raise ValueError("Simulator requires a local http://127.0.0.1 origin")
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -31,12 +48,11 @@ def request(server, path, body=None, token=None, identity=None, method=None, sta
 
 
 def write(path, value):
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(value, indent=2), encoding="utf8")
-    tmp.replace(path)
+    atomic_write(path, json.dumps(value, indent=2).encode())
 
 
 def append(path, item):
+    private_file(path)
     with path.open("a", encoding="utf8") as f:
         print(json.dumps(item), file=f)
 
@@ -68,10 +84,19 @@ def args(argv=None):
 class Phone:
     def __init__(self, a):
         self.a = a
-        root = Path(a.data_dir).resolve()
+        root = Path(a.data_dir).absolute()
         self.fw, self.user = root/"firmware", root/"userdata"
         self.identity, self.config = self.fw/"identity.json", self.fw/"config.json"
         self.queue, self.log = self.fw/"queue.jsonl", self.fw/"boot_log.jsonl"
+        if root.is_symlink() or root.resolve() != root:
+            raise ValueError("Unsafe simulator root")
+        for directory in (self.fw, self.user):
+            if directory.exists() or directory.is_symlink():
+                protect(directory, directory=True)
+        for path in (self.identity, self.config, self.queue, self.log, self.user/"profile.json",
+                     self.user/"setup_pending.json", self.user/"photos.txt"):
+            if path.exists() or path.is_symlink():
+                protect(path)
         self.rng = random.Random(a.seed)
         self.x = self.y = self.until = 0
         self.lat, self.lon, self.battery = a.home_lat, a.home_lon, a.battery
@@ -101,7 +126,9 @@ class Phone:
             if a.command == "wipe" or self.user.exists() or self.config.exists():
                 raise SystemExit("Need an enrolled phone to wipe or an empty directory to enrol")
             a.server = a.server or "http://127.0.0.1:8000"
-            self.fw.mkdir(parents=True, exist_ok=True)
+            if not self.fw.parent.exists():
+                private_dir(self.fw.parent)
+            private_dir(self.fw)
             self.owner, pw = a.owner_email, a.owner_password
             if a.demo_owner or not (self.owner or pw):
                 self.owner, pw = "demo@aegis.os", "demo1234"
@@ -124,7 +151,7 @@ class Phone:
             write(self.config, dict(owner=self.owner, server=a.server.rstrip("/"), name=a.name, model=a.model))
             write(self.identity, self.i)
             self.restore()
-        self.queue.touch(exist_ok=True)
+        private_file(self.queue)
         append(self.log, dict(at=time.time(), boot=self.i["state"]))
         print("SIMULATED TRACKING |", self.i["hardware_id"], "bound to", self.owner, flush=True)
         if a.command == "run" and a.scenario == "stolen":
@@ -132,10 +159,10 @@ class Phone:
             self.apply("MARK_STOLEN")
 
     def restore(self):
-        self.user.mkdir(exist_ok=True)
+        private_dir(self.user)
         (self.user/"setup_pending.json").unlink(missing_ok=True)
         write(self.user/"profile.json", {"owner": self.owner, "simulated": True})
-        (self.user/"photos.txt").write_text("Sample photo album")
+        atomic_write(self.user/"photos.txt", b"Sample photo album")
 
     def send(self, action, body):
         return request(self.a.server, "/api/device/"+action, body, identity=self.i)
@@ -164,9 +191,7 @@ class Phone:
         except OSError:
             pass
         if sent:
-            tmp = self.queue.with_suffix(".tmp")
-            tmp.write_bytes(b"".join(lines[sent:]))
-            tmp.replace(self.queue)
+            atomic_write(self.queue, b"".join(lines[sent:]))
             print("Flushed", sent, "reports", flush=True)
 
     def heartbeat(self, event=None):
@@ -188,7 +213,7 @@ class Phone:
             shutil.rmtree(self.user)
         self.i.update(state="frp_locked", wipe_count=self.i["wipe_count"]+1)
         write(self.identity, self.i)
-        self.user.mkdir()
+        private_dir(self.user)
         write(self.user/"setup_pending.json", dict(requires_owner=self.owner))
         append(self.log, dict(at=time.time(), event="WIPE_SURVIVED", count=self.i["wipe_count"]))
         self.heartbeat("WIPE_SURVIVED")

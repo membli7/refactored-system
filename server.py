@@ -1,4 +1,5 @@
 """AegisOS synthetic device lab. One SQLite connection, serialized transactions."""
+from collections import deque
 import hashlib
 import hmac
 import json
@@ -10,6 +11,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
+
+from sim_storage import private_file, protect
 
 COMMANDS = set("LOCATE LOCK UNLOCK PLAY_ALARM STOP_ALARM MARK_STOLEN MARK_FOUND FACTORY_WIPE GO_OFFLINE COME_ONLINE".split())
 DEMO = "demo@aegis.os"
@@ -93,6 +96,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_request(self):
         try:
+            if hasattr(self.server, "sim_origin"):
+                origin = self.server.sim_origin
+                require(self.headers.get_all("Host") == [urlsplit(origin).netloc]
+                        and self.headers.get_all("Origin", [origin]) == [origin]
+                        and self.headers.get("Sec-Fetch-Site") in (None, "same-origin", "none"),
+                        403, "Local simulator requests only")
             assets = {"/": "text/html", "/index.html": "text/html",
                       "/style.css": "text/css", "/app.js": "text/javascript"}
             path = urlsplit(self.path).path
@@ -105,8 +114,12 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw or b"{}")
             require(isinstance(body, dict))
             self.db = self.server.db
-            with self.server.lock, self.db:
-                result = self.route(path, body, raw)
+            if (hasattr(self.server, "sim_origin") and self.command == "POST"
+                    and path in ("/api/register", "/api/login")):
+                result = self.sim_auth(path, body)
+            else:
+                with self.server.lock, self.db:
+                    result = self.route(path, body, raw)
             self.respond(200, result)
         except Problem as exc:
             self.respond(exc.args[0], {"error": exc.args[1]})
@@ -122,26 +135,62 @@ class Handler(BaseHTTPRequestHandler):
         self.db.execute("INSERT INTO events VALUES(NULL,?,?,?,?,?,?)",
                         (device, time.time(), kind, detail, lat, lon))
 
+    def issue_session(self, user):
+        session = token()
+        now = time.time()
+        self.db.execute("DELETE FROM sessions WHERE expires<=?", (now,))
+        self.db.execute("INSERT INTO sessions VALUES(?,?,?)", (digest(session), user["id"], now+86400))
+        return dict(token=session, email=user["email"])
+
+    def sim_auth(self, path, body):
+        email = field(body, "email").lower()
+        field(body, "password")
+        pw = body["password"]
+        register = path == "/api/register"
+        if register:
+            require("@" in email and len(pw) >= 8, 400, "Enter email and at least 8 password characters")
+        # One loopback origin. Bound both the rolling budget and simultaneous hashes.
+        server = self.server
+        require(server.hash_slots.acquire(blocking=False), 429, "Sign-in busy, try later")
+        try:
+            with server.lock:
+                attempts, limit = server.auth_limits[path]
+                now = time.monotonic()
+                while attempts and attempts[0] <= now - 60:
+                    attempts.popleft()
+                require(len(attempts) < limit, 429, "Try again in a minute")
+                attempts.append(now)
+                user = self.one("SELECT * FROM owners WHERE email=?", email)
+                if register:
+                    require(not user, 409, "Account exists")
+                    require(self.one("SELECT count(*) FROM owners")[0] < MAX_OWNERS, 429, "Lab full")
+            salt = secrets.token_bytes(16) if register else (user["salt"] if user else bytes(16))
+            check = password(pw, salt)
+            with server.lock, self.db:
+                if register:
+                    # Recheck capacity and uniqueness after releasing the lock for PBKDF2.
+                    require(self.one("SELECT count(*) FROM owners")[0] < MAX_OWNERS, 429, "Lab full")
+                    require(self.db.execute("INSERT OR IGNORE INTO owners VALUES(NULL,?,?,?)",
+                                            (email, salt, check)).rowcount, 409, "Account exists")
+                    user = self.one("SELECT * FROM owners WHERE email=?", email)
+                else:
+                    require(user and hmac.compare_digest(check, user["digest"]), 401, "Invalid credentials")
+                return self.issue_session(user)
+        finally:
+            server.hash_slots.release()
+
     def route(self, path, b, raw):
         run = self.db.execute
         now = time.time()
         post = self.command == "POST"
-        if post and path in ("/api/register", "/api/login"):
+        # The private server completes its second factor inside this same transaction.
+        if post and path == "/api/login":
             email = field(b, "email").lower()
             field(b, "password")
-            pw = b["password"]
-            if path == "/api/register":
-                require("@" in email and len(pw) >= 8, 400, "Enter email and at least 8 password characters")
-                salt = secrets.token_bytes(16)
-                require(run("INSERT OR IGNORE INTO owners VALUES(NULL,?,?,?)",
-                            (email, salt, password(pw, salt))).rowcount, 409, "Account exists")
             user = self.one("SELECT * FROM owners WHERE email=?", email)
-            if path == "/api/login":
-                check = password(pw, user["salt"] if user else bytes(16))
-                require(user and hmac.compare_digest(check, user["digest"]), 401, "Invalid credentials")
-            session = token()
-            run("INSERT INTO sessions VALUES(?,?,?)", (digest(session), user["id"], now+86400))
-            return dict(token=session, email=email)
+            check = password(b["password"], user["salt"] if user else bytes(16))
+            require(user and hmac.compare_digest(check, user["digest"]), 401, "Invalid credentials")
+            return self.issue_session(user)
         if post and path.startswith("/api/device/"):
             return self.device(path.split("/api/device/")[1], b, raw, now)
 
@@ -258,11 +307,33 @@ class Handler(BaseHTTPRequestHandler):
         return {} if rssi is not None else dict(state=state, wipe_count=count)
 
 
-def make_server(host="0.0.0.0", port=8000, database="aegis.db"):
+MAX_OWNERS = 64
+
+
+def make_server(host="127.0.0.1", port=8000, database="aegis.db"):
+    if host != "127.0.0.1":
+        raise ValueError("Simulator is loopback only")
+    if database != ":memory:":
+        private_file(Path(database))
+        for suffix in ("-journal", "-wal", "-shm"):
+            sidecar = Path(str(database) + suffix)
+            if sidecar.exists() or sidecar.is_symlink():
+                protect(sidecar)
     http = ThreadingHTTPServer((host, port), Handler)
+    http.sim_origin = f"http://{host}" + (f":{http.server_port}" if http.server_port != 80 else "")
+    http.auth_limits = {"/api/register": (deque(), 5), "/api/login": (deque(), 30)}
+    http.hash_slots = threading.BoundedSemaphore(2)
     http.lock = threading.Lock()
     db = http.db = sqlite3.connect(database, check_same_thread=False)
     db.row_factory = sqlite3.Row
+    if os.name == "nt" and database != ":memory:":
+        # Keep the journal's protected ACL across commits instead of recreating
+        # it with the parent directory's inherited permissions on every write.
+        private_file(Path(str(database) + "-journal"))
+        if db.execute("PRAGMA journal_mode=TRUNCATE").fetchone()[0] != "truncate":
+            db.close()
+            http.server_close()
+            raise RuntimeError("Cannot protect the simulator rollback journal")
     db.executescript(SCHEMA)
     with db:
         salt = secrets.token_bytes(16)

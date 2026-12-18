@@ -29,6 +29,8 @@ class System(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        for attempts, _ in self.http.auth_limits.values():
+            attempts.clear()  # Independent simulated minute for each test case.
         self.email = self._testMethodName+"@test.example"
         self.login = dict(email=self.email, password="unique-demo")
         self.token = request(self.base, "/api/register", self.login)["token"]

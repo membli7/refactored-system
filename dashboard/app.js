@@ -1,7 +1,8 @@
 "use strict";
 const $ = id => document.getElementById(id);
 document.querySelectorAll(".logo").forEach(x => x.append($("logo").content.cloneNode(true)));
-let token = localStorage.aegis, selected, registering = false, version = 0, timer;
+try { localStorage.removeItem("aegis"); } catch {} // Retire persisted simulator sessions.
+let token, selected, registering = false, version = 0, timer;
 const escapeText = x => String(x ?? "").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
 const label = s => s.replaceAll("_"," ").toLowerCase().replace(/^./, c => c.toUpperCase());
 const clock = t => new Date(t*1000).toLocaleTimeString([], {hour12:false});
@@ -14,6 +15,7 @@ function toast(msg){
 }
 async function api(path, body){
   const res = await fetch("api/"+path, {
+    redirect:"error", mode:"same-origin",
     method:body ? "POST":"GET",
     headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},
     body:JSON.stringify(body)
@@ -46,7 +48,7 @@ $("account").onsubmit = async e=>{
   e.preventDefault();
   try{
     const result = await api(registering?"register":"login",{email:$("email").value,password:$("password").value});
-    localStorage.aegis = token = result.token;
+    token = result.token;
     $("account").reset();
     await enter();
   }catch(err){ $("error").textContent=err.message; }
@@ -54,7 +56,6 @@ $("account").onsubmit = async e=>{
 function signOut(){
   token = selected = null;
   version++;
-  delete localStorage.aegis;
   $("console").hidden = true;
   $("auth").hidden = false;
   $("confirm").close();
@@ -203,5 +204,4 @@ function grid(points,color){
   g.fillStyle=color+"26";g.beginPath();g.arc(0,0,p.accuracy,0,7);g.fill();
   g.fillStyle=color;g.strokeStyle="white";g.beginPath();g.arc(0,0,9,0,7);g.fill();g.stroke();
 }
-if(token)enter().catch(e=>$("error").textContent=e.message);
 setInterval(refresh,2000);
