@@ -5,6 +5,58 @@ import test from "node:test";
 import {runInNewContext} from "node:vm";
 import worker,{hash,otp} from "./worker.mjs";
 
+function loginFixture(db) {
+  return {
+    prepare(s) { return {bind(...args) {
+      const q=db.prepare(s);
+      return {first:()=>q.get(...args),run:()=>({meta:q.run(...args)})};
+    }}; },
+    batch:queries=>queries.map(q=>q.run())
+  };
+}
+
+test("Owner OTP budget survives concurrent requests and resets after expiry or success",async t=>{
+  const db=new DatabaseSync(":memory:");
+  t.after(()=>db.close());
+  const schema=readFileSync(new URL("./schema.sql",import.meta.url),"utf8");
+  db.exec(schema);
+  const password=crypto.randomUUID(), factor=Buffer.from(crypto.getRandomValues(new Uint8Array(20))).toString("base64");
+  const email="owner@example.com", other="other@example.com";
+  for (const id of [email,other]) {
+    db.prepare("INSERT INTO owner(email,verifier,factor) VALUES(?,?,?)").run(id,await hash(password),factor);
+  }
+  const step=Math.floor(Date.now()/30000), valid=await otp(factor,step);
+  const codes=[valid,await otp(factor,step-1),await otp(factor,step+1)];
+  const wrong=["000000","000001","000002","000003"].find(code=>!codes.includes(code));
+  const login=(overrides={})=>worker.fetch(new Request("https://test.example/api/login",{
+    method:"POST",body:JSON.stringify({email,password,otp:wrong,...overrides})
+  }),{DB:loginFixture(db)});
+  const budget=()=>db.prepare("SELECT * FROM otp_budget WHERE email=?").get(email);
+  assert.equal((await login({password:"wrong"})).status,401);
+  assert.equal(budget(),undefined);
+  const results=await Promise.all(Array.from({length:10},(_,i)=>login({email:i%2?email:" OWNER@EXAMPLE.COM "})));
+  assert.deepEqual(results.map(r=>r.status).sort(),[401,401,401,401,401,429,429,429,429,429]);
+  const saved=budget();
+  assert.equal(saved.attempts,5);
+  db.exec(schema);
+  const blocked=await login({otp:valid});
+  assert.equal(blocked.status,429);
+  const retry=Number(blocked.headers.get("Retry-After"));
+  assert.ok(retry>0 && retry<=900);
+  assert.deepEqual(budget(),saved);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sessions").get().n,0);
+  assert.equal((await login({email:other,otp:valid})).status,200);
+  db.prepare("UPDATE otp_budget SET expires=unixepoch() WHERE email=?").run(email);
+  assert.equal((await login()).status,401);
+  assert.equal(budget().attempts,1);
+  assert.equal((await login({otp:valid})).status,200);
+  assert.equal(budget(),undefined);
+  assert.equal((await login({otp:valid})).status,401);
+  assert.equal(budget().attempts,1);
+  db.exec("DROP TABLE otp_budget");
+  assert.equal((await login({otp:valid})).status,500);
+});
+
 test("Owner pairing, signed outage replay, access boundaries and deletion",async()=>{
   const db=new DatabaseSync(":memory:");
   db.exec(readFileSync(new URL("./schema.sql",import.meta.url),"utf8"));

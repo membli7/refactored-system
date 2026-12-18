@@ -1,4 +1,8 @@
 import {capabilities,dispatch,verifyAssignment} from "./management.mjs";
+const OTP_LIMIT = 5, OTP_WINDOW = 15 * 60;
+class OtpLimited extends Error {
+  constructor(seconds) { super("Too many sign-in attempts"); this.seconds = seconds; }
+}
 const encode = s => new TextEncoder().encode(s);
 const hex = bytes => Array.from(new Uint8Array(bytes), x => x.toString(16).padStart(2,"0")).join("");
 const token = () => hex(crypto.getRandomValues(new Uint8Array(32)));
@@ -57,13 +61,27 @@ async function route(req,env) {
     const email = field(b.email,150).trim().toLowerCase();
     const owner = await first("SELECT * FROM owner WHERE email=? AND verifier=?",email,await hash(field(b.password)));
     check(owner,401);
+    // Reserve before checking the code. A single D1 write serializes concurrent
+    // attempts across isolates. Denied requests never extend the lockout.
+    const budget = await first(`INSERT INTO otp_budget(email,attempts,expires)
+      VALUES(?,1,unixepoch()+?)
+      ON CONFLICT(email) DO UPDATE SET
+        attempts=CASE WHEN expires<=unixepoch() THEN 1 ELSE attempts+1 END,
+        expires=CASE WHEN expires<=unixepoch() THEN excluded.expires ELSE expires END
+      WHERE expires<=unixepoch() OR attempts<?
+      RETURNING attempts`,email,OTP_WINDOW,OTP_LIMIT);
+    if (!budget) {
+      const row = await first("SELECT expires-unixepoch() AS remaining FROM otp_budget WHERE email=?",email);
+      throw new OtpLimited(Math.max(1,row?.remaining ?? 1));
+    }
     let step = Math.floor(now/30);
     if (await otp(owner.factor,step)!==b.otp) step--;
     check(await otp(owner.factor,step)===b.otp,401);
     const session = token();
     const result = await sql("UPDATE owner SET step=? WHERE email=? AND step<?",step,email,step).run();
     check(result.meta.changes===1,401);
-    await db.batch([sql("DELETE FROM sessions WHERE expires<=?",now),
+    await db.batch([sql("DELETE FROM otp_budget WHERE email=?",email),
+      sql("DELETE FROM sessions WHERE expires<=?",now),
       sql("INSERT INTO sessions VALUES(?,?,?)",await hash(session),email,now+43200),audit(email,"signed in")]);
     return {token:session,email};
   }
@@ -211,6 +229,11 @@ export default {
     const headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"};
     try { return Response.json(await route(req,env),{headers}); }
     catch (e) {
+      if (e instanceof OtpLimited) {
+        headers["Retry-After"]=String(e.seconds);
+        return Response.json({error:"Too many attempts. Try again in "+Math.ceil(e.seconds/60)+" min with a fresh code."},
+          {status:429,headers});
+      }
       const status=Number.isInteger(e)?e:500;
       return Response.json({error:status===401?"Sign in again with a fresh code":"Request failed ("+status+")"},{status,headers});
     }

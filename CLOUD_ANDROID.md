@@ -6,6 +6,17 @@ For a dedicated company-owned phone undergoing a supervised factory reset, use t
 
 This pilot uses a GitHub-hosted Android build and a private owner dashboard on Cloudflare Workers Free with D1. The browser simulator and USB pilot use separate accounts and databases.
 
+## Owner sign-in limits
+
+Apply the updated `cloud/schema.sql` to D1 before deploying the Worker. It adds the
+`otp_budget` table. Login fails closed if this table is missing.
+
+After the owner key is verified, each account has five authenticator attempts
+in 15 minutes from the first attempt. Successful sign-in clears the counter.
+Incorrect or reused codes count. HTTP 429 includes the remaining wait in seconds
+in `Retry-After`. Retrying during the wait does not extend it. Use a fresh code
+after the wait. If unexpected lockouts recur, investigate possible owner key exposure.
+
 ## Connect a phone you own
 
 1. On the Windows account used for provisioning, open **Show-Cloud-Login.cmd** in private. Copy your owner ID and owner key into a password manager. Add the setup key to a separate authenticator you can reach if the phone goes missing. Close the window afterward. The email-shaped owner ID is an alias. It has no inbox.
